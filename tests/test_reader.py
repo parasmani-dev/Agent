@@ -135,9 +135,12 @@ def _write_pdf(tmp_path, contents: bytes):
     return path
 
 
-def _encrypted_blank_pdf(user_password: str) -> bytes:
+def _encrypted_pdf(user_password: str) -> bytes:
+    from pypdf import PdfReader
+
+    reader = PdfReader(BytesIO(_make_pdf([{"text": "encrypted evidence"}])))
     writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
+    writer.append(reader)
     writer.encrypt(user_password=user_password, owner_password="owner")
     output = BytesIO()
     writer.write(output)
@@ -308,6 +311,28 @@ def test_rejects_zero_byte_pdf(tmp_path):
         read_pdf(path, paper)
 
 
+def test_rejects_valid_pdf_with_only_blank_pages(tmp_path):
+    paper = search_papers("topic")[0]
+    path = _write_pdf(tmp_path, _make_pdf([{}, {}]))
+
+    with pytest.raises(PdfEmptyError, match="(?i)no extractable text") as error:
+        read_pdf(path, paper)
+
+    assert "text-based PDF" in str(error.value)
+    assert "OCR-processed version" in str(error.value)
+
+
+def test_rejects_zero_page_pdf(tmp_path):
+    paper = search_papers("topic")[0]
+    path = _write_pdf(tmp_path, _make_pdf([]))
+
+    with pytest.raises(PdfEmptyError, match="(?i)no extractable text") as error:
+        read_pdf(path, paper)
+
+    assert "text-based PDF" in str(error.value)
+    assert "OCR-processed version" in str(error.value)
+
+
 def test_maps_corrupt_pdf_to_ingest_error(tmp_path):
     paper = search_papers("topic")[0]
     path = _write_pdf(tmp_path, b"not a PDF")
@@ -318,17 +343,19 @@ def test_maps_corrupt_pdf_to_ingest_error(tmp_path):
 
 def test_decrypts_pdf_with_empty_user_password(tmp_path):
     paper = search_papers("topic")[0]
-    path = _write_pdf(tmp_path, _encrypted_blank_pdf(""))
+    path = _write_pdf(tmp_path, _encrypted_pdf(""))
 
     document = read_pdf(path, paper)
 
     assert document.source_kind == "full_text"
-    assert document.passages == ()
+    assert document.passages == (
+        Passage(paper.id, 1, "encrypted evidence"),
+    )
 
 
 def test_rejects_pdf_with_non_empty_user_password(tmp_path):
     paper = search_papers("topic")[0]
-    path = _write_pdf(tmp_path, _encrypted_blank_pdf("secret"))
+    path = _write_pdf(tmp_path, _encrypted_pdf("secret"))
 
     with pytest.raises(PdfEncryptedError, match="password"):
         read_pdf(path, paper)

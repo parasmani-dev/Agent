@@ -101,7 +101,7 @@ class PdfIngestError(Exception):
 
 
 class PdfEmptyError(PdfIngestError):
-    """Raised when a PDF file has no content."""
+    """Raised when a PDF is empty or contains no extractable text."""
 
 
 class PdfCorruptError(PdfIngestError):
@@ -236,6 +236,11 @@ def read_pdf_with_report(
 
         if scanned_pages:
             raise PdfScannedError(scanned_pages)
+        if not passages:
+            raise PdfEmptyError(
+                "PDF contains no extractable text. Provide a text-based PDF "
+                "or an OCR-processed version."
+            )
     except PdfIngestError:
         raise
     except PdfReadError as error:

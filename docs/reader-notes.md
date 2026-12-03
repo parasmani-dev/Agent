@@ -12,7 +12,7 @@
 | Error class | Meaning and message |
 | --- | --- |
 | `PdfIngestError` | Base class for PDF ingestion and download errors; it has no standalone message. |
-| `PdfEmptyError` | The file is zero bytes or yields no bytes. Message: `PDF file is empty: <path>`. |
+| `PdfEmptyError` | The file is zero bytes or yields no bytes, or a valid PDF produces no extractable passages. The no-text message recommends a text-based PDF or an OCR-processed version. |
 | `PdfCorruptError` | The parser's documented read error indicates malformed or unreadable PDF data. Message: `Could not read PDF file <path>; it may be damaged or malformed.` |
 | `PdfEncryptedError` | The PDF cannot be opened with an empty user password. The message says either that it could not be opened with an empty password or that a non-empty password is required. |
 | `PdfScannedError` | One or more image-only pages have no extractable text. The message lists their physical page numbers and says OCR or manual review is required. No partial document is returned. |
