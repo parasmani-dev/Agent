@@ -20,13 +20,20 @@ Tests: `tests/test_extraction.py`.
 ## Flow for a real paper
 
 1. Group passages by page and cut the text into chunks of at most 12,000 characters.
-2. If there are more than 6 chunks, keep the first chunk plus the chunks that mention
+2. If there are more than 6 primary chunks, keep the first chunk plus the chunks that mention
    methods, data and results most, and record which pages were not sent.
 3. Send each chunk to the model with the prompt below. Malformed output gets one retry,
    then `InvalidModelOutputError`.
 4. Validate every proposed claim against the document (next section).
-5. Merge chunk results into one `Summary`. Unknown values are exactly `Not reported`
-   with no evidence.
+5. For multiple sections, consolidate already-sent source excerpts in one additional
+   bounded model stage. Prioritize dataset, implementation, results and limitations
+   headings, including page continuations. The model cites IDs for original source
+   blocks instead of rewriting quotations. Resolve each ID locally and run the same
+   paper/page/quote/numeric validation against the original PDF. This stage adds no
+   new text coverage. Preserve all accepted section candidates in the report.
+6. Produce one coherent `Summary`. Unknown values are exactly `Not reported` with
+   no evidence. If consolidation cannot validate a replacement for an earlier
+   accepted field, retain one earlier statement with an explicit review flag.
 
 ## Validation rules
 
@@ -86,9 +93,11 @@ still passes.
 
 ## Cost, limits and retries
 
-- Default per paper: at most 6 chunks x 2 malformed-output attempts = 12 logical
-  model calls. Each call permits at most 3 HTTP requests, for an absolute maximum
-  of 36 HTTP requests if every generation and transport attempt is consumed.
+- Library default per paper: at most 6 primary chunks plus one consolidation stage,
+  each with at most 2 malformed-output attempts = 14 logical model calls. Each call
+  permits at most 3 HTTP requests, for at most 42 HTTP requests with all retries.
+  A one-chunk paper does not need consolidation. The app's 8-section default is
+  bounded by (8 + 1) x 2 x 3 = 54 HTTP requests per paper in the worst case.
 - Each request contains at most 12,000 document characters plus prompt overhead;
   output is bounded with `max_completion_tokens=2048`. Character/token ratios are
   estimates, not a guarantee of provider usage or cost.
@@ -106,6 +115,8 @@ still passes.
 - `report.model_calls` counts logical completions (including malformed-JSON
   retries); `report.provider_requests` counts actual HTTP attempts for Groq.
   Custom clients without a request counter report `None` for HTTP attempts.
+  `report.reconciled` identifies the consolidation stage and `report.source_candidates`
+  preserves earlier accepted statements/evidence instead of hiding them.
 - Checked official Groq documentation on December 3, 2026:
   [rate limits](https://console.groq.com/docs/rate-limits),
   [structured output](https://console.groq.com/docs/structured-outputs), and
@@ -251,3 +262,32 @@ For source-audit reproduction, record the paper version and PDF hash, configured
 model, date, chunk settings, provider request count and checked physical pages.
 Never commit local .env files. Unit tests mock HTTP and clear provider settings,
 including when the user's local shell already has keys configured.
+
+
+## Spiking-DD regression audit
+
+The user exposed a real false-negative/aggregation issue using arXiv 2407.20633.
+Full text was supplied, but conditions and author-stated limitations were lost when
+model-written quotations failed exact validation. Early concatenation also repeated
+dataset paraphrases and mixed training progress with the main evaluation result.
+The fix uses bounded source-block references for cross-section consolidation,
+retains original source candidates, refuses unsupported claims of reporting absence,
+and normalizes equivalent decimal/unit notation without treating 94% and 94.40%
+as the same quantity. Full coverage still does not imply semantic correctness.
+
+
+Spiking-DD follow-up verification: a full source-reference run used 8 logical model
+calls and 11 HTTP requests. It recovered the main table result and the limitations
+section. Follow-up consolidation-only checks reused that source inventory rather
+than repeating primary calls. The final check used one HTTP request and retained
+all six fields without validation rejection in that stage. Conditions included the
+reported GPU/RAM, framework, optimizer and 30-epoch schedule. Raw local records are
+under ignored output/spiking-audit/; none of these checks asserts semantic approval.
+The source describes average video duration, so a student should preserve that
+qualifier rather than treating every sample as an exact fixed duration.
+
+Additional regressions cover equivalent decimal/percent/scale notation, dimensions,
+number words attached to measurement units and sentence-final punctuation. Original
+line breaks are preserved in evidence so source-derived spans can be revalidated.
+The main evidence page no longer uses canvas grids for rejected-item diagnostics
+or note corrections. Native forms preserve explicit human changes and approval reset.

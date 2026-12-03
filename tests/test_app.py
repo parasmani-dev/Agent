@@ -62,6 +62,8 @@ def test_live_results_require_review_and_clear_pdf_when_selection_changes(monkey
     app.button(key="run").click().run()
     assert not app.exception
     assert app.checkbox[0].value is False
+    assert len(app.text_area) == 1
+    assert not app.get("data_editor")
     pdf_button = next(button for button in app.button if button.label.startswith("Prepare PDF"))
     assert pdf_button.disabled
     app.checkbox[0].check().run()

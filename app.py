@@ -70,7 +70,7 @@ if live:
             st.code("GROQ_API_KEY=your_key\nGROQ_MODEL=your_model\n# Optional for compatible reasoning models:\nGROQ_REASONING_EFFORT=low", language="text")
             st.caption("Save these settings in .env next to app.py, use process variables, or top-level .streamlit/secrets.toml settings. Keys stay on the server.")
         max_chunks = st.slider("Text sections per paper", 1, 12, 8,
-                               help="A larger budget reads more text and uses more of your model quota. Long PDFs can still be partly read.")
+                               help="A larger budget reads more text and uses more of your model quota. Multi-section notes use an additional bounded consolidation stage. Long PDFs can still be partly read.")
     if config_error:
         st.error(config_error)
     search_limit = st.number_input("Maximum search results", min_value=3, max_value=10, value=5)
@@ -122,7 +122,7 @@ if live and selected:
     st.caption("Live analysis sends selected PDF text to Groq and uses your account quota.")
     st.caption("Uploaded PDFs must match the selected metadata. Physical PDF page numbers are used, which may differ from printed page labels.")
 
-fingerprint = (context, tuple(chosen), max_chunks, settings.get("GROQ_MODEL"),
+fingerprint = ("section-consolidation-v2", context, tuple(chosen), max_chunks, settings.get("GROQ_MODEL"),
                settings.get("GROQ_REASONING_EFFORT"),
                tuple((pid, hashlib.sha256(data).hexdigest()) for pid, data in uploads.items()))
 if st.session_state.get("observed_inputs") != fingerprint:
@@ -178,14 +178,18 @@ if result:
             if report:
                 coverage = report.coverage
                 percent = 100 * coverage.chars_sent / max(1, coverage.chars_total)
-                st.caption(f"Text read: {percent:.0f}% · {len(coverage.pages_sent)} of {coverage.total_pages} text-bearing pages seen · {report.model_calls} model calls / {report.provider_requests} HTTP requests")
-                with st.expander("Coverage & review warnings", expanded=True):
+                coverage_label = "100%" if not coverage.truncated else f"{min(percent, 99.9):.1f}%"
+                st.caption(f"Text supplied to model: {coverage_label} · {len(coverage.pages_sent)} of {coverage.total_pages} text-bearing pages seen · {report.model_calls} model calls / {report.provider_requests} HTTP requests")
+                with st.expander("Coverage & review warnings", expanded=False):
+                    if report.reconciled:
+                        st.caption("Source sections were consolidated into one summary; earlier candidates remain in the audit download.")
                     for flag in report.review_flags:
-                        st.warning(flag)
+                        if not flag.startswith("semantic support is unverified"):
+                            st.warning(flag)
                     for warning in result.reader_warnings.get(summary.paper.id, []):
                         st.warning(warning)
                     if report.rejected:
-                        st.dataframe([asdict(item) for item in report.rejected], hide_index=True, width="stretch")
+                        st.table([asdict(item) for item in report.rejected])
             if summary.paper.id in result.edited_papers:
                 st.info("These notes include human corrections. The extraction report describes the original AI output.")
             for claim in summary.claims:
@@ -195,17 +199,22 @@ if result:
                         st.caption(f"{passage.paper_id}, {'synthetic page' if summary.paper.is_demo else 'physical PDF page'} {passage.page}")
                         st.text(passage.text)
                     if not claim.evidence:
-                        st.write("Not reported in the supplied text; incomplete coverage may miss facts.")
+                        if report and not report.coverage.truncated:
+                            st.write("No supporting evidence was retained for this field. Supplying all text does not guarantee every fact was extracted.")
+                        else:
+                            st.write("Not reported in the retained evidence. Unread text may contain this information.")
             if result.mode == "live":
                 with st.expander("Correct these notes"):
                     st.caption("Edit a value and enter the supporting physical PDF pages, separated by commas. Use Not reported for unsupported information. Changed claims retain the full text from those pages for checking.")
                     with st.form(f"edit_{summary.paper.id}_{revision}"):
-                        rows = st.data_editor([
-                            {"Field": c.field, "Value": c.value,
-                             "Evidence pages": ", ".join(map(str, sorted({p.page for p in c.evidence})))}
-                            for c in summary.claims
-                        ], disabled=["Field"], hide_index=True, width="stretch",
-                           key=f"rows_{summary.paper.id}_{revision}")
+                        rows = []
+                        for claim in summary.claims:
+                            value = st.text_area(claim.field.title(), value=claim.value,
+                                                 key=f"value_{summary.paper.id}_{claim.field}_{revision}")
+                            pages = st.text_input(f"Evidence pages for {claim.field}",
+                                                  value=", ".join(map(str, sorted({p.page for p in claim.evidence}))),
+                                                  key=f"pages_{summary.paper.id}_{claim.field}_{revision}")
+                            rows.append({"Field": claim.field, "Value": value, "Evidence pages": pages})
                         save = st.form_submit_button("Apply corrections")
                     if save:
                         try:

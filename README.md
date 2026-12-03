@@ -11,7 +11,8 @@ Repository: https://github.com/parasmani-dev/Agent
 - **Offline demo:** three explicitly fictional papers; no API key or network.
 - **Live research:** query the official arXiv API, select up to five real papers,
   download their PDFs or upload matching local PDFs, then extract six structured
-  fields with checkable physical-page evidence using Groq.
+  fields with checkable physical-page evidence using Groq. Multiple sections are
+  consolidated using references to original source blocks, with one extra bounded stage.
 - **Evidence review:** inspect quotes, PDF-reading warnings, coverage, rejected
   claims and experiment-alignment flags. Correct notes and supporting page numbers.
 - **Comparison:** inspect datasets, splits, metrics, conditions and missing facts

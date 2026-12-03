@@ -48,7 +48,7 @@ The UI permits 1-5 selected papers, recommending 3-5. Reader limits are 50 MiB a
 200 physical pages. The default app extraction budget is eight 6,000-character
 sections per paper, adjustable from 1 to 12 sections. Malformed model output and
 transport retries are separately bounded; maximum HTTP attempts are therefore
-section_budget x 2 x 3 per paper. Coverage and actual request counts are reported.
+(section_budget + 1) x 2 x 3 per paper for multi-section documents. Coverage and actual request counts are reported.
 
 PDFs are kept only in a temporary directory for the run and removed after success
 or failure. Extracted passages remain in that browser session. The audit download
@@ -166,3 +166,20 @@ state that it proves the offline workflow, not live source accuracy. Before fina
 submission the team still chooses and approves its actual corpus, checks the final
 export, and records the demo video; this document does not claim those human steps
 have already happened.
+
+
+## Post-integration correction: Spiking-DD
+
+A user-provided live output for [Spiking-DD](https://arxiv.org/abs/2407.20633)
+revealed that full text coverage can coexist with missing extracted facts. Source
+pages 5-7 contain implementation conditions and an explicit limitations section;
+the earlier summary missed them and mixed training progress with Table 1 results.
+This is a substantive extraction defect, not proof that the paper omitted the facts.
+
+The corrective update adds source-reference consolidation across sections, preserves
+raw accepted candidates in the audit, and rejects unsupported claims of absence.
+It removes the two canvas grids from the summary diagnostics/correction form in favor
+of an HTML table and native fields, and makes missing-evidence text coverage-aware.
+This adds one bounded consolidation stage for multi-section analysis. The original
+249-test/three-paper validation record above is historical; correction validation
+is recorded in the corresponding PR update and source-audit notes.
