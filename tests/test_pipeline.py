@@ -1,0 +1,72 @@
+import pytest
+
+from research_agent.discovery import search_papers
+from research_agent.extraction import summarize_paper
+from research_agent.models import Claim, Document, Paper, Passage, Summary
+from research_agent.pipeline import run_demo
+from research_agent.synthesis import write_review
+
+
+def test_full_demo_has_traceable_claims_and_references():
+    run = run_demo("road accident detection")
+    assert len(run.summaries) == len(run.comparison) == 3
+    for summary in run.summaries:
+        assert f"[{summary.paper.id}]" in run.review
+        for claim in summary.claims:
+            assert claim.evidence
+            assert all(p.paper_id == summary.paper.id for p in claim.evidence)
+            assert any(claim.value in p.text for p in claim.evidence)
+    assert "SYNTHETIC DEMO" in run.review
+    assert "do not prove gaps" in run.review
+
+
+def test_different_tests_are_not_ranked_by_score():
+    run = run_demo("road accidents")
+    assert len(run.notes) == 3
+    assert all("datasets or testing conditions differ" in n for n in run.notes)
+    assert all("do not rank" in n for n in run.notes)
+
+
+def test_selection_is_respected():
+    papers = search_papers("topic")
+    run = run_demo("topic", papers[:1])
+    assert len(run.summaries) == 1
+    assert run.notes == []
+    assert "DEMO-02" not in run.review
+
+
+def test_missing_fields_are_not_invented():
+    paper = search_papers("topic")[0]
+    doc = Document(paper, (Passage(paper.id, 1, "problem: Detect accidents."),),
+                   "synthetic_full_text")
+    summary = summarize_paper(doc)
+    assert summary.get("dataset") == "Not reported"
+    assert next(c for c in summary.claims if c.field == "dataset").evidence == ()
+
+
+def test_rejects_cross_paper_or_missing_evidence():
+    paper = search_papers("topic")[0]
+    with pytest.raises(ValueError):
+        Summary(paper, "full_text", (Claim("result", "99%", ()),))
+    with pytest.raises(ValueError):
+        Summary(paper, "full_text", (Claim("result", "99%", (Passage("other", 1, "99%"),)),))
+    with pytest.raises(ValueError):
+        Document(paper, (Passage("other", 1, "text"),), "full_text")
+
+
+def test_rejects_empty_selection_and_topic():
+    with pytest.raises(ValueError):
+        search_papers(" ")
+    with pytest.raises(ValueError):
+        run_demo("topic", [])
+
+
+def test_live_features_do_not_silently_return_fake_papers():
+    with pytest.raises(NotImplementedError):
+        search_papers("topic", demo=False)
+    paper = Paper("real", "Actual paper", ("Author",), 2025, "", "abstract")
+    doc = Document(paper, (Passage("real", 1, "Text"),), "full_text")
+    with pytest.raises(NotImplementedError):
+        summarize_paper(doc)
+    with pytest.raises(NotImplementedError):
+        write_review("topic", [Summary(paper, "full_text", ())])

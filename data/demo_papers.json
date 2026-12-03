@@ -1,0 +1,47 @@
+[
+  {
+    "paper": {
+      "id": "DEMO-01",
+      "title": "Synthetic study A: daytime accident detection",
+      "authors": ["Demo Author A"],
+      "year": 2025,
+      "source_url": "",
+      "abstract": "Fictional fixture testing an image classifier on daytime road scenes.",
+      "is_demo": true
+    },
+    "passages": [
+      {"page": 1, "text": "problem: Identify accident scenes in daytime camera images.\nmethod: An image classifier predicts whether a frame contains an accident."},
+      {"page": 2, "text": "dataset: Synthetic DayRoad fixture, 1000 invented images.\nresult: 95% accuracy on the fictional held-out split.\nconditions: Bright daytime scenes from fixed cameras.\nlimitations: Night-time performance was not evaluated."}
+    ]
+  },
+  {
+    "paper": {
+      "id": "DEMO-02",
+      "title": "Synthetic study B: night-time accident detection",
+      "authors": ["Demo Author B"],
+      "year": 2025,
+      "source_url": "",
+      "abstract": "Fictional fixture testing temporal video classification in low light.",
+      "is_demo": true
+    },
+    "passages": [
+      {"page": 1, "text": "problem: Detect accident events in low-light video.\nmethod: A temporal classifier combines information across video frames."},
+      {"page": 3, "text": "dataset: Synthetic NightRoad fixture, 400 invented clips.\nresult: 90% accuracy on the fictional held-out split.\nconditions: Night-time scenes from fixed cameras.\nlimitations: Heavy rain and moving cameras were not evaluated."}
+    ]
+  },
+  {
+    "paper": {
+      "id": "DEMO-03",
+      "title": "Synthetic study C: accident detection in rain",
+      "authors": ["Demo Author C"],
+      "year": 2026,
+      "source_url": "",
+      "abstract": "Fictional fixture exploring accident detection in rainy road scenes.",
+      "is_demo": true
+    },
+    "passages": [
+      {"page": 1, "text": "problem: Detect accidents when rain reduces camera visibility.\nmethod: A video classifier uses augmented rainy frames during training."},
+      {"page": 2, "text": "dataset: Synthetic RainRoad fixture, 300 invented clips.\nresult: F1 score of 0.84 on the fictional held-out split.\nconditions: Rainy daytime scenes from fixed cameras.\nlimitations: Generalization to new cities was not evaluated."}
+    ]
+  }
+]
