@@ -3,9 +3,11 @@
 
 from itertools import combinations
 from pathlib import Path
+from html import escape
+from io import BytesIO
 import re
 
-from research_agent.models import Summary
+from research_agent.models import Claim, Summary
 
 
 MISSING = "Not reported"
@@ -33,19 +35,22 @@ def _paper_details(summary: Summary) -> dict[str, str]:
     combined = f"{conditions}; {result}"
 
     sample_size = _extract_detail(combined, [
-        r"(?:sample\s*size|participants|subjects|images|samples|n)"
-        r"\s*[:=]\s*([^,;\n]+)",
+        r"\b(?:sample\s*size|participants|subjects|images|samples|n)\b"
+        r"\s*[:=]\s*(\d[\d,]*)(?![\d.%])\b",
     ])
 
     data_split = _extract_detail(combined, [
-        r"(?:data\s*split|train(?:ing)?/test\s*split|split)"
+        r"\b(?:data\s*split|train(?:ing)?/test\s*split|split)\b"
         r"\s*[:=]\s*([^,;\n]+)",
     ])
 
-    metric = _extract_detail(result, [
-        r"(accuracy|precision|recall|f1[- ]?score|auc|roc[- ]auc|mAP|RMSE|MAE)"
-        r"\s*[:=]?\s*[\d.]+%?",
-    ])
+    metric_names = re.findall(
+        r"\b(accuracy|precision|recall|f1(?:[- ]?score)?|roc[- ]auc|auc|mAP|RMSE|MAE)\b",
+        result, re.IGNORECASE,
+    )
+    normalized = {re.sub(r"[- ]?score$", "", name.casefold()) for name in metric_names}
+    metric = " / ".join(sorted(normalized)) if normalized else MISSING
+
 
     return {
         "Sample Size": sample_size,
@@ -57,6 +62,7 @@ def _paper_details(summary: Summary) -> dict[str, str]:
 def compare_papers(summaries: list[Summary]) -> list[dict[str, str]]:
     """Generate comparison rows for selected research papers."""
 
+    _validate_sources(summaries)
     rows = []
 
     for summary in summaries:
@@ -87,6 +93,7 @@ def comparison_notes(summaries: list[Summary]) -> list[str]:
     Preserve both wording contracts used by the existing project tests.
     """
 
+    _validate_sources(summaries)
     notes = []
 
     for first, second in combinations(summaries, 2):
@@ -111,15 +118,21 @@ def comparison_notes(summaries: list[Summary]) -> list[str]:
         )
 
         # Dataset comparison
-        if dataset_differs:
+        if dataset_a == MISSING or dataset_b == MISSING:
+            reasons.append("dataset compatibility cannot be established")
+        elif dataset_differs:
             reasons.append("datasets differ")
 
         # Testing condition comparison
-        if conditions_differ:
+        if conditions_a == MISSING or conditions_b == MISSING:
+            reasons.append("testing condition compatibility cannot be established")
+        elif conditions_differ:
             reasons.append("testing conditions differ")
 
         # Backward-compatible wording required by test_pipeline.py
-        if dataset_differs or conditions_differ:
+        if (dataset_differs or conditions_differ) and MISSING not in (
+            dataset_a, dataset_b, conditions_a, conditions_b
+        ):
             reasons.append(
                 "datasets or testing conditions differ"
             )
@@ -293,16 +306,41 @@ def _validate_review(
 ) -> None:
     """Reject citation IDs not present in the selected papers."""
 
-    selected_ids = {summary.paper.id for summary in summaries}
-    cited_ids = re.findall(r"\[([A-Za-z0-9_-]+)\]", review)
-
-    unknown = sorted(set(cited_ids) - selected_ids)
-
-    if unknown:
-        raise ValueError(
-            "Review contains unknown citation ID(s): "
-            + ", ".join(unknown)
+    cited_ids = []
+    for token in re.findall(r"\[([^\]\n]+)\]", review):
+        match = re.fullmatch(
+            r"([A-Za-z0-9][A-Za-z0-9._/-]*)(?:, p\. ([1-9]\d*(?:, [1-9]\d*)*))?",
+            token,
         )
+        if not match:
+            raise ValueError(f"Malformed citation: [{token}]")
+        paper_id, page_text = match.groups()
+        cited_ids.append(paper_id)
+        if page_text:
+            summary = next((s for s in summaries if s.paper.id == paper_id), None)
+            if summary is not None:
+                allowed = {p.page for c in summary.claims for p in c.evidence}
+                if not set(map(int, page_text.split(", "))) <= allowed:
+                    raise ValueError(f"Citation has an unsupported page: [{token}]")
+    verify_citations(cited_ids, summaries)
+
+
+def _validate_sources(summaries: list[Summary]) -> None:
+    """The shared schema cannot express abstract locators; refuse them explicitly."""
+    if len({s.paper.id for s in summaries}) != len(summaries):
+        raise ValueError("Duplicate paper IDs are not allowed.")
+    demo_flags = {s.paper.is_demo for s in summaries}
+    if len(demo_flags) > 1:
+        raise ValueError("Synthetic demo and real papers must be reviewed separately.")
+    for summary in summaries:
+        expected = "synthetic_full_text" if summary.paper.is_demo else "full_text"
+        if summary.source_kind != expected:
+            raise ValueError(
+                "Only full-text summaries are supported. Abstract-only evidence has "
+                "no PDF page locator; do not represent it as full text."
+            )
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", summary.paper.id):
+            raise ValueError("Paper IDs must be valid citation identifiers.")
 
 
 def write_review(
@@ -319,156 +357,88 @@ def write_review(
             "Select at least one paper before generating a review."
         )
 
-    paper_ids = [summary.paper.id for summary in summaries]
-
-    if len(set(paper_ids)) != len(paper_ids):
-        raise ValueError("Duplicate paper IDs are not allowed.")
-
-    # Preserve the synthetic demo behaviour.
+    _validate_sources(summaries)
     if all(summary.paper.is_demo for summary in summaries):
-        return _write_demo_review(topic, summaries)
-
-    # Do not silently generate unsupported real-paper reviews.
+        review = _write_demo_review(topic, summaries)
+        _validate_review(review, summaries)
+        return review
     if any(not summary.claims for summary in summaries):
         raise NotImplementedError(
-            "Real-paper review requires extracted claims and supporting "
-            "evidence. Complete the extraction/provider integration first."
+            "Real-paper review requires extracted claims and supporting evidence."
         )
 
     lines = [
-        "# Literature Review",
-        "",
-        f"**Research topic:** {topic.strip()}",
-        "",
-        "## Scope",
-        "",
-        f"This review summarizes {len(summaries)} selected research paper(s). "
-        "Its findings are limited to the supplied records and evidence.",
-        "",
-        "## Individual paper findings",
-        "",
+        "# Literature Review", "", f"**Research topic:** {topic.strip()}", "",
+        f"This review covers {len(summaries)} selected full-text papers. Findings "
+        "are limited to the supplied summaries; evidence and references require human review.",
+        "", "## Paper findings", "",
     ]
-
+    labels = {
+        "problem": "Problem", "method": "Method", "dataset": "Dataset",
+        "result": "Result", "conditions": "Conditions", "limitations": "Author-reported limitation",
+    }
     for summary in summaries:
-        paper = summary.paper
-
-        lines.extend([
-            f"### {paper.title} [{paper.id}]",
-            "",
-            f"**Authors:** {', '.join(paper.authors) or MISSING}",
-            f"**Year:** {paper.year}",
-            f"**Source:** {paper.source_url or MISSING}",
-            "",
-        ])
-
-        for claim in summary.claims:
-            lines.append(
-                f"- **{claim.field.title()}:** "
-                f"{claim.value}{_claim_locator(claim)}"
-            )
-
+        lines.extend([f"### {summary.paper.title} [{summary.paper.id}]", ""])
+        # Always show all six fields, including genuinely missing information.
+        for field, label in labels.items():
+            claim = next((c for c in summary.claims if c.field == field), None)
+            value = _value(summary, field)
+            locator = _claim_locator(claim) if claim and value != MISSING else ""
+            lines.append(f"- **{label}:** {value}{locator}")
         lines.append("")
 
-    # Comparative analysis
-    lines.extend([
-        "## Comparative analysis",
-        "",
-    ])
-
-    rows = compare_papers(summaries)
-
-    headers = [
-        "Paper",
-        "Method",
-        "Dataset",
-        "Sample Size",
-        "Data Split",
-        "Metric",
-        "Result",
-    ]
-
-    lines.append("| " + " | ".join(headers) + " |")
-    lines.append(
-        "| " + " | ".join(["---"] * len(headers)) + " |"
-    )
-
-    for row in rows:
-        values = [
-            row[header].replace("|", "\\|").replace("\n", " ")
-            for header in headers
-        ]
-
-        lines.append("| " + " | ".join(values) + " |")
-
-    # Comparability warnings
-    lines.extend([
-        "",
-        "### Comparability warnings",
-        "",
-    ])
-
-    notes = comparison_notes(summaries)
-
-    if notes:
-        lines.extend(f"- {note}" for note in notes)
-    else:
-        lines.append(
-            "Only one paper was selected; pairwise comparison is unavailable."
-        )
-
-    # Limitations
-    lines.extend([
-        "",
-        "## Limitations and candidate research gaps",
-        "",
-        "The following statements distinguish reported limitations from "
-        "questions inferred from the selected records.",
-        "",
-    ])
-
+    lines.extend(["## Comparative analysis", ""])
+    # Summarize agreement only where reported dataset strings actually match.
+    datasets = {}
     for summary in summaries:
-        limitation = next(
-            (
-                claim
-                for claim in summary.claims
-                if claim.field == "limitations"
-            ),
-            None,
-        )
-
-        if limitation and limitation.value != MISSING:
-            lines.append(
-                f"- **Author-reported limitation — {summary.paper.id}:** "
-                f"{limitation.value}{_claim_locator(limitation)}"
+        dataset = _value(summary, "dataset")
+        if dataset != MISSING:
+            datasets.setdefault(dataset.casefold(), []).append(summary)
+    for group in datasets.values():
+        if len(group) > 1:
+            citations = " ".join(
+                _claim_locator(next(c for c in s.claims if c.field == "dataset")).strip()
+                for s in group
             )
-
+            lines.append(f"The supplied summaries report the same dataset, "
+                         f"{group[0].get('dataset')}. {citations}")
+    notes = comparison_notes(summaries)
+    # Group repeated warnings to keep a 3-5 paper review concise. All factual
+    # compatibility statements retain locators to the underlying compared fields.
+    grouped_notes = {}
+    for (first, second), note in zip(combinations(summaries, 2), notes):
+        reason = note.split(": ", 1)[1]
+        group = grouped_notes.setdefault(reason, {"pairs": [], "summaries": {}})
+        group["pairs"].append(f"{first.paper.id} / {second.paper.id}")
+        for summary in (first, second):
+            group["summaries"][summary.paper.id] = summary
+    for reason, group in grouped_notes.items():
+        locators = []
+        for summary in group["summaries"].values():
+            evidence = tuple(dict.fromkeys(
+                p for c in summary.claims if c.field in ("dataset", "conditions", "result")
+                for p in c.evidence
+            ))
+            if evidence:
+                locators.append(_claim_locator(Claim("comparison", "evidence", evidence)).strip())
+            else:
+                locators.append(f"[{summary.paper.id}]")
+        lines.append(f"- {'; '.join(group['pairs'])}: {reason} {' '.join(locators)}")
+    if not notes:
+        lines.append("Only one paper was selected; pairwise comparison is unavailable.")
     lines.extend([
-        "",
-        "**Candidate research questions:** The selected papers do not "
-        "address every possible method, dataset or evaluation condition. "
-        "Further investigation may be warranted, but these selected records "
-        "alone cannot establish a gap across the wider literature.",
-        "",
-        "## References",
-        "",
+        "", "## Limitations and candidate research gaps", "",
+        "Author-reported limitations are listed with evidence above. Candidate research "
+        "questions should investigate whether those limitations can be addressed under "
+        "comparable evaluation conditions. These selected records alone cannot establish "
+        "a gap across the wider literature, and differing scores do not establish a disagreement.",
+        "", "## References", "",
+        *[_reference_line(s.paper) for s in summaries], "",
+        "Human review required: verify each claim against its passages and the original "
+        "PDF, then check references before academic submission.",
     ])
-
-    for summary in summaries:
-        lines.append(_reference_line(summary.paper))
-
-    lines.extend([
-        "",
-        "## Review limitations",
-        "",
-        "This review is based only on the supplied summaries and their "
-        "supporting passages. Human verification of evidence and references "
-        "is required before academic submission.",
-    ])
-
     review = "\n".join(lines)
-
     _validate_review(review, summaries)
-
     return review
 
 
@@ -488,78 +458,103 @@ def export_markdown(
 def export_pdf(
     review: str,
     output_path: str | Path,
+    *,
+    max_pages: int = 2,
 ) -> Path:
-    """Export a Markdown review as a readable PDF."""
+    """Render the review at readable size; reject overflow without truncating text.
 
+    Install the optional requirements-export.txt. Output is only replaced after
+    page-count validation; a failed export leaves an existing file untouched.
+    """
+    if not review.strip():
+        raise ValueError("Cannot export an empty review.")
+    if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+        raise ValueError("max_pages must be a positive integer.")
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import getSampleStyleSheet
-        from reportlab.platypus import (
-            SimpleDocTemplate,
-            Paragraph,
-            Spacer,
-        )
         from reportlab.lib.units import mm
-
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle
+        from reportlab.lib import colors
+        from pypdf import PdfReader
     except ImportError as exc:
         raise RuntimeError(
-            "PDF export requires reportlab. Install it using: "
-            "pip install reportlab"
+            "PDF export requires optional dependencies: pip install -r requirements-export.txt"
         ) from exc
 
+    styles = getSampleStyleSheet()
+    styles["BodyText"].fontSize = 9
+    styles["BodyText"].leading = 11
+    styles["BodyText"].spaceAfter = 2
+    styles["BodyText"].spaceBefore = 0
+    for name, size in [("Title", 17), ("Heading2", 11), ("Heading3", 10)]:
+        styles[name].fontSize = size
+        styles[name].leading = size + 2
+        styles[name].spaceBefore = 5
+        styles[name].spaceAfter = 4
+    styles["BodyText"].splitLongWords = True
+
+    def inline(text):
+        # Only our limited Markdown emphasis becomes markup; source HTML is data.
+        text = escape(text).replace("—", "-").replace("–", "-")
+        return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+
+    buffer = BytesIO()
+    document = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=17*mm,
+                                 leftMargin=17*mm, topMargin=14*mm, bottomMargin=15*mm)
+    story = []
+    lines = review.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("| "):
+            table_lines = []
+            while i < len(lines) and lines[i].startswith("| "):
+                table_lines.append(lines[i]); i += 1
+            cells = []
+            for row in table_lines:
+                values = re.split(r"(?<!\\)\|", row.strip().strip("|"))
+                if all(re.fullmatch(r"\s*:?-+:?\s*", v) for v in values):
+                    continue
+                cells.append([Paragraph(inline(v.strip().replace(r"\|", "|")), styles["BodyText"])
+                              for v in values])
+            if cells:
+                table = Table(cells, colWidths=[document.width/len(cells[0])]*len(cells[0]),
+                              repeatRows=1, hAlign="LEFT")
+                table.setStyle(TableStyle([
+                    ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#edf2f7")),
+                    ("GRID", (0,0), (-1,-1), .4, colors.HexColor("#cbd5e0")),
+                    ("VALIGN", (0,0), (-1,-1), "TOP"),
+                ]))
+                story.append(table)
+            continue
+        if line.startswith("# "):
+            story.append(Paragraph(inline(line[2:]), styles["Title"]))
+        elif line.startswith("## "):
+            story.append(Paragraph(inline(line[3:]), styles["Heading2"]))
+        elif line.startswith("### "):
+            story.append(Paragraph(inline(line[4:]), styles["Heading3"]))
+        elif line.strip():
+            text = "&#8226; " + inline(line[2:]) if line.startswith("- ") else inline(line)
+            story.append(Paragraph(text, styles["BodyText"]))
+        else:
+            pass  # Heading keepWithNext must reach text rather than a blank spacer.
+        i += 1
+
+    def footer(canvas, doc):
+        canvas.setFont("Helvetica", 8)
+        canvas.drawRightString(A4[0]-17*mm, 8*mm, f"Page {doc.page}")
+
+    document.build(story, onFirstPage=footer, onLaterPages=footer)
+    data = buffer.getvalue()
+    pages = len(PdfReader(BytesIO(data)).pages)
+    if pages > max_pages:
+        raise ValueError(
+            f"Review renders to {pages} pages; limit is {max_pages}. "
+            "Shorten the supplied summaries or explicitly choose a larger max_pages. "
+            "No content was truncated or output file replaced."
+        )
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    document = SimpleDocTemplate(
-        str(path),
-        pagesize=A4,
-        rightMargin=18 * mm,
-        leftMargin=18 * mm,
-        topMargin=18 * mm,
-        bottomMargin=18 * mm,
-    )
-
-    styles = getSampleStyleSheet()
-    story = []
-
-    for line in review.splitlines():
-        escaped = (
-            line.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        )
-
-        if line.startswith("# "):
-            story.append(
-                Paragraph(escaped[2:], styles["Title"])
-            )
-
-        elif line.startswith("## "):
-            story.append(
-                Paragraph(escaped[3:], styles["Heading2"])
-            )
-
-        elif line.startswith("### "):
-            story.append(
-                Paragraph(escaped[4:], styles["Heading3"])
-            )
-
-        elif line.startswith("- "):
-            story.append(
-                Paragraph(
-                    "&#8226; " + escaped[2:],
-                    styles["BodyText"],
-                )
-            )
-
-        elif line.strip():
-            story.append(
-                Paragraph(escaped, styles["BodyText"])
-            )
-
-        else:
-            story.append(Spacer(1, 5))
-
-    document.build(story)
-
+    path.write_bytes(data)
     return path

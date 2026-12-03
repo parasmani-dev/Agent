@@ -247,3 +247,127 @@ def test_demo_review_has_references():
 
     assert result.review is not None
     assert len(result.review.strip()) > 0
+
+@pytest.mark.parametrize("result", ["Precision: 95%", "precision: 0.95", "Mean: 10"])
+def test_metric_numbers_are_not_sample_sizes(result):
+    assert compare_papers([make_summary(result=result)])[0]["Sample Size"] == "Not reported"
+
+
+@pytest.mark.parametrize("conditions,expected", [("n=1,200; split: 80/20", "1,200"),
+                                                  ("sample size: 250", "250")])
+def test_explicit_sample_sizes(conditions, expected):
+    assert compare_papers([make_summary(conditions=conditions)])[0]["Sample Size"] == expected
+
+
+@pytest.mark.parametrize("paper_id", ["2501.01234", "hep-th/9901001", "PAPER-01"])
+def test_citation_formats_and_locators(paper_id):
+    from research_agent.synthesis import _validate_review
+    summary = make_summary(paper_id=paper_id)
+    _validate_review(f"[{paper_id}] [{paper_id}, p. 1]", [summary])
+
+
+@pytest.mark.parametrize("citation", ["[9999.99999]", "[hep-th/9999999]",
+                                      "[9999.99999, p. 1]", "[UNKNOWN](https://example.org)",
+                                      "[P1, p. 99]", "[P1, p. zero]"])
+def test_unknown_or_invalid_review_citations_are_rejected(citation):
+    from research_agent.synthesis import _validate_review
+    with pytest.raises(ValueError):
+        _validate_review(citation, [make_summary()])
+
+
+def test_mixed_synthetic_and_real_sources_are_rejected():
+    from research_agent.pipeline import run_demo
+    summaries = [make_summary(), run_demo("topic").summaries[0]]
+    for action in (compare_papers, comparison_notes):
+        with pytest.raises(ValueError, match="separately"):
+            action(summaries)
+    with pytest.raises(ValueError, match="separately"):
+        write_review("topic", summaries)
+
+
+def test_abstract_only_evidence_is_not_given_pdf_locators():
+    from dataclasses import replace
+    summary = replace(make_summary(), source_kind="abstract_only")
+    with pytest.raises(ValueError, match="Abstract-only"):
+        write_review("topic", [summary])
+
+
+def test_missing_claims_stay_visible_in_review():
+    from dataclasses import replace
+    summary = replace(make_summary(), claims=make_summary().claims[:1])
+    review = write_review("topic", [summary])
+    assert "**Dataset:** Not reported" in review
+    assert "**Conditions:** Not reported" in review
+
+
+def test_f1_short_metric_is_recognized():
+    assert compare_papers([make_summary(result="F1: 0.90")])[0]["Metric"] == "f1"
+
+
+def test_review_does_not_invent_disagreement_or_wider_gaps():
+    review = write_review("topic", [make_summary(), make_summary(paper_id="P2")])
+    assert "cannot establish a gap" in review
+    assert "do not establish a disagreement" in review
+    assert "same dataset" in review
+    assert "[P1, p. 1]" in review
+
+
+def test_pdf_export_is_bounded_and_keeps_evidence(tmp_path):
+    pytest.importorskip("reportlab")
+    from pypdf import PdfReader
+    from research_agent.synthesis import export_pdf
+    summaries = [make_summary(paper_id=f"2501.0000{i}") for i in range(1, 6)]
+    review = write_review("Research paper comparison", summaries)
+    path = export_pdf(review, tmp_path / "review.pdf")
+    reader = PdfReader(path)
+    assert 1 <= len(reader.pages) <= 2
+    text = "\n".join(page.extract_text() for page in reader.pages)
+    assert "**" not in text
+    for summary in summaries:
+        assert summary.paper.id in text
+        assert summary.paper.source_url in text
+    assert "p. 1" in text
+    assert "Page 1" in text
+
+
+def test_pdf_overflow_does_not_replace_existing_output(tmp_path):
+    pytest.importorskip("reportlab")
+    from research_agent.synthesis import export_pdf
+    path = tmp_path / "existing.pdf"
+    path.write_bytes(b"existing output")
+    with pytest.raises(ValueError, match="No content was truncated"):
+        export_pdf("# Long review\n" + "Long evidence paragraph. " * 4000, path)
+    assert path.read_bytes() == b"existing output"
+
+
+def test_pdf_renders_markdown_tables_and_source_markup_as_data(tmp_path):
+    pytest.importorskip("reportlab")
+    from pypdf import PdfReader
+    from research_agent.synthesis import export_pdf
+    path = export_pdf("# Test\n| Paper | Result |\n| --- | --- |\n| P1 | A & B <tag> |", tmp_path / "table.pdf")
+    text = PdfReader(path).pages[0].extract_text()
+    assert "A & B <tag>" in text
+    assert "---" not in text
+
+
+@pytest.mark.parametrize("content,limit", [("", 2), ("review", 0), ("review", True)])
+def test_pdf_rejects_invalid_export_requests(tmp_path, content, limit):
+    from research_agent.synthesis import export_pdf
+    with pytest.raises(ValueError):
+        export_pdf(content, tmp_path / "invalid.pdf", max_pages=limit)
+
+
+def test_metric_names_are_recognized_after_numbers_and_all_are_compared():
+    row = compare_papers([make_summary(result="95% accuracy; F1 score of 0.90")])[0]
+    assert row["Metric"] == "accuracy / f1"
+    notes = comparison_notes([make_summary(result="95% accuracy"),
+                              make_summary(paper_id="P2", result="95% accuracy; 0.90 F1")])
+    assert "evaluation metrics differ" in notes[0]
+
+
+def test_missing_evaluation_details_are_not_claimed_to_differ():
+    notes = comparison_notes([make_summary(dataset="Not reported", conditions="Not reported"),
+                              make_summary(paper_id="P2")])
+    assert "compatibility cannot be established" in notes[0]
+    assert "datasets differ" not in notes[0]
+    assert "testing conditions differ" not in notes[0]
