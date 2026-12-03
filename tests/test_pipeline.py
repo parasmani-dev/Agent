@@ -66,6 +66,8 @@ def test_rejects_empty_selection_and_topic():
 
 
 def test_live_features_do_not_silently_return_fake_papers(monkeypatch):
+    for name in ("GROQ_API_KEY", "GROQ_MODEL", "LLM_PROVIDER", "GROQ_REASONING_EFFORT"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(discovery, "_last_request_time", None)
 
     def fail_network(*args, **kwargs):
