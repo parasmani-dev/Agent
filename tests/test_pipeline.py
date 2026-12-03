@@ -1,6 +1,10 @@
+import urllib.error
+import urllib.request
+
 import pytest
 
-from research_agent.discovery import search_papers
+from research_agent import discovery
+from research_agent.discovery import DiscoveryError, search_papers
 from research_agent.extraction import summarize_paper
 from research_agent.models import Claim, Document, Paper, Passage, Summary
 from research_agent.pipeline import run_demo
@@ -61,12 +65,61 @@ def test_rejects_empty_selection_and_topic():
         run_demo("topic", [])
 
 
-def test_live_features_do_not_silently_return_fake_papers():
-    with pytest.raises(NotImplementedError):
+def test_live_features_do_not_silently_return_fake_papers(monkeypatch):
+    monkeypatch.setattr(discovery, "_last_request_time", None)
+
+    def fail_network(*args, **kwargs):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_network)
+    with pytest.raises(DiscoveryError):
         search_papers("topic", demo=False)
+
     paper = Paper("real", "Actual paper", ("Author",), 2025, "", "abstract")
     doc = Document(paper, (Passage("real", 1, "Text"),), "full_text")
     with pytest.raises(NotImplementedError):
         summarize_paper(doc)
     with pytest.raises(NotImplementedError):
         write_review("topic", [Summary(paper, "full_text", ())])
+
+
+def test_live_discovery_returns_non_demo_papers(monkeypatch):
+    monkeypatch.setattr(discovery, "_last_request_time", None)
+    payload = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<feed xmlns="http://www.w3.org/2005/Atom">'
+        b"<entry>"
+        b"<id>http://arxiv.org/abs/2501.01234v1</id>"
+        b"<title>Live Road Safety Study</title>"
+        b"<author><name>Ada Lovelace</name></author>"
+        b"<published>2025-01-10T00:00:00Z</published>"
+        b"<summary>Evaluates accident detection on traffic cameras.</summary>"
+        b"</entry>"
+        b"</feed>"
+    )
+
+    class _FakeResponse:
+        def read(self) -> bytes:
+            return payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse())
+
+    papers = search_papers("road accidents", limit=1, demo=False)
+
+    assert papers == [
+        Paper(
+            id="2501.01234",
+            title="Live Road Safety Study",
+            authors=("Ada Lovelace",),
+            year=2025,
+            source_url="https://arxiv.org/abs/2501.01234",
+            abstract="Evaluates accident detection on traffic cameras.",
+            is_demo=False,
+        )
+    ]
