@@ -41,3 +41,23 @@ def test_audit_runner_saves_shared_summary_and_report_without_key(tmp_path, monk
     assert record["report"]["review_flags"]
     assert "test-key-must-not-be-written" not in output.read_text()
     assert "test-key-must-not-be-written" not in capsys.readouterr().out
+
+
+def test_shared_handoff_fixture_is_accepted_by_synthesis():
+    from pathlib import Path
+    from research_agent.models import Summary, Claim
+    from research_agent.synthesis import compare_papers, write_review
+    record = json.loads((Path(__file__).parent / "fixtures/extraction/handoff.json").read_text())
+    data = record["summary"]
+    metadata = data["paper"]
+    paper = Paper(**{**metadata, "authors": tuple(metadata["authors"])})
+    claims = tuple(Claim(c["field"], c["value"], tuple(Passage(**p) for p in c["evidence"]))
+                   for c in data["claims"])
+    summary = Summary(paper, data["source_kind"], claims)
+    rows = compare_papers([summary])
+    review = write_review("Authored synthetic boundary test - not a real literature review", [summary])
+    assert rows[0]["Result"] == "90% accuracy on the held-out split."
+    assert rows[0]["Conditions"] == "20% of clips held out for testing."
+    assert "[REAL-1, p. 3]" in review
+    assert "[REAL-1]" in review
+    assert record["report"]["semantic_support_verified"] is False

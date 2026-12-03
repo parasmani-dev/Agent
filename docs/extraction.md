@@ -165,7 +165,9 @@ failure, missing configuration, long-document coverage, chunk merging, prompt-in
 fencing and the HTTP adapter.
 
 Automated tests make no real Groq calls. Separate manual live validation is recorded below.
-The final automated suite contains 67 passing tests on Python 3.14/Windows.
+The extraction branch initially passed 67 tests. After merging current main
+(including the discovery, reader and synthesis PRs), the complete suite passes
+224 tests on Python 3.14/Windows, including the extraction-to-synthesis fixture.
 
 ## Manual paper audit
 
@@ -210,6 +212,10 @@ corrected for the synthesis handoff; it was not accepted as automatically factua
   local boundary check, without copying his module into this branch. Markdown generation
   and PDF export succeeded; the one-page PDF was rendered and visually inspected.
   This checks a module boundary, not the complete application's live pipeline.
+  After merging main, Tanmay's reader returned identical normalized text on all
+  15 physical pages compared with the PDF text used for the live audit. The
+  shared pipeline test was resolved to preserve mocked discovery and clear
+  provider configuration; no unit test requires a live API.
 
 ## Hand-off to synthesis (Harsha)
 
