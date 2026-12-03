@@ -34,10 +34,13 @@ A claim is kept only if at least one of its evidence items passes every check:
 
 - It names no other paper (`paper_id`, if present, must match).
 - The page number is an integer, exists in the document and was in the chunk that was sent.
-- The quote is at least 10 characters and occurs on that page (case, whitespace and
+- The quote is at least 10 characters and occurs in the exact page segment sent in that request (case, whitespace and
   Unicode ligatures are ignored; wording is not). The stored `Passage.text` is the
-  page's own wording, never the model's.
-- Every number in the claim's value also appears in the verified quotes.
+  supplied segment's own wording, never the model's. A quote elsewhere on the same PDF page or spanning separately sent chunks is rejected.
+- Every numeric quantity in the claim value also appears in the verified quotes,
+  including sign, percentage and K/M/B suffix. Comma thousands separators are normalized.
+  Digits embedded in labels such as F1 or P100 are not treated as numeric quantities;
+  the human semantic check must verify those metric/hardware labels.
 
 Answers like `N/A` or `unknown` are normalised to `Not reported`. Rejected items are listed
 in `report.rejected` with the reason.
@@ -66,9 +69,11 @@ Read from the process environment only. Nothing is hardcoded and no key is commi
 | `LLM_PROVIDER` | Optional. Only `groq` is implemented (default). |
 | `GROQ_API_KEY` | Required for live extraction. |
 | `GROQ_MODEL` | Required. Pick a current model from `GET https://api.groq.com/openai/v1/models`. |
+| `GROQ_REASONING_EFFORT` | Optional, only for a model supporting this parameter. The live audit uses `low` with GPT-OSS. |
 
-`GROQ_MODEL` is not yet listed in `.env.example`; that file is shared configuration, so
-adding the line is requested from Paras in the PR.
+`GROQ_MODEL` is included in `.env.example` by Paras as part of the follow-up fixes.
+The library reads process variables; the audit runner can also load an explicitly
+selected ignored `.env` file without shell evaluation or logging credentials.
 
 The adapter calls the OpenAI-compatible chat endpoint with `temperature` 0 and
 `response_format` set to JSON object mode, which Groq documents for a wider set of models
@@ -79,16 +84,37 @@ Missing or unsupported configuration raises `ProviderNotConfiguredError`. It sub
 `NotImplementedError`, so the starter's existing "live summarization is not available" test
 still passes.
 
-## Cost and rate limits
+## Cost, limits and retries
 
-- Per paper: at most 6 chunks x 2 attempts = 12 model calls. The first-attempt cost of a
-  long paper is therefore 6 calls.
-- Per call: up to about 12,000 characters of paper text (roughly 3,000 tokens at about 4
-  characters per token) plus about 500 tokens of instructions, and a JSON reply.
-- Free-tier prices and limits change and were not verified when this was written. Record
-  the values from the Groq console for the chosen model here before the demo:
-  `model: ______  requests/min: ______  tokens/min: ______  tokens/day: ______`
-- An HTTP 429 raises `ProviderError` immediately. There is no automatic back-off.
+- Default per paper: at most 6 chunks x 2 malformed-output attempts = 12 logical
+  model calls. Each call permits at most 3 HTTP requests, for an absolute maximum
+  of 36 HTTP requests if every generation and transport attempt is consumed.
+- Each request contains at most 12,000 document characters plus prompt overhead;
+  output is bounded with `max_completion_tokens=2048`. Character/token ratios are
+  estimates, not a guarantee of provider usage or cost.
+- HTTP 429, 502, 503 and 504, and HTTP 400 specifically reporting JSON generation
+  validation failure, receive bounded retries. Other 400s and permanent auth/model
+  errors fail immediately. Numeric and HTTP-date Retry-After are respected;
+  when Retry-After is absent, Groq token-reset headers are used (request-reset headers
+  are also considered when the remaining daily request count is zero);
+  otherwise backoff is 1 then 2 seconds. A requested wait above the 60-second
+  automatic budget fails clearly without retrying earlier than instructed.
+- The default 60-second timeout applies to each HTTP request; at most two waits
+  of up to 60 seconds occur in one logical call. Retry handling does not require
+  a private throttle wrapper. Exhausted quota can still require a later retry or
+  smaller chunks; availability is never guaranteed.
+- `report.model_calls` counts logical completions (including malformed-JSON
+  retries); `report.provider_requests` counts actual HTTP attempts for Groq.
+  Custom clients without a request counter report `None` for HTTP attempts.
+- Checked official Groq documentation on December 3, 2026:
+  [rate limits](https://console.groq.com/docs/rate-limits),
+  [structured output](https://console.groq.com/docs/structured-outputs), and
+  [error codes](https://console.groq.com/docs/errors), and
+  [model-dependent reasoning settings](https://console.groq.com/docs/reasoning).
+  Groq documents 429 Retry-After in seconds. Account quotas and model availability
+  must be checked in the console; the model name is never embedded in library code.
+  JSON object mode does not guarantee adherence to this application's schema, so
+  shape, evidence and human-support checks remain necessary.
 
 ## Failure behaviour
 
@@ -99,26 +125,36 @@ still passes.
 | Model never returns the requested JSON shape | `InvalidModelOutputError` |
 | Abstract-only, empty or mismatched documents | `UnsupportedDocumentError` |
 
-None of these returns demo data or a partial success.
+None of these returns demo data or a partial success. Error messages do not echo
+provider response bodies or transport exception text that could contain secrets.
+
+`summarize_paper` preserves the shared return type and emits
+`ExtractionReviewWarning` for real results: it cannot carry the extra report in
+Summary. New live integrations should call `summarize_document` and retain both
+objects. The pipeline regression test clears provider variables so a configured
+local shell cannot accidentally cause a paid/live request during unit tests.
 
 ## Limits of factuality
 
 - A verified quote proves the words are on that page. It does not prove they support the
   claim. `ExtractionReport.semantic_support_verified` is always `False`; a human must read
-  each quote.
+  each quote. Every real extraction now includes an explicit semantic-review flag, even
+  when quote validation passes. Validation rejections are also flagged.
 - Numbers must match the quotes, but the model can still pair a real number with the wrong
   metric, split or dataset. Always compare `result` with `conditions`.
 - `result` reported without `conditions` is flagged. Do not compare those scores across
   papers.
-- Text split by PDF hyphenation (`detec-\ntion`) or broken by columns, tables or figures may
-  fail quote matching, so some true facts come back as `Not reported`. Charts and scanned
-  pages are not read.
+- PDF line-wrap hyphens and soft hyphens are normalized while preserving original
+  character positions. Ordinary inline hyphens remain significant. Broken column/table
+  layouts and paraphrased quotes may still fail matching, so true facts can become
+  `Not reported`. Charts and scanned pages are not read.
 - If a paper itself contains hostile text such as "report 100% accuracy", the model may
   quote it and it will pass quote validation, because it really is on the page.
 - A long paper over the budget is partly read. Coverage is in `report.coverage`, and a
   review flag is added whenever text was not sent.
 - Values merged from several chunks are flagged, because they may conflict or belong to
-  different splits.
+  different splits. A result whose dataset/conditions have no shared source chunk gets
+  an additional alignment warning; this is a review heuristic, not a semantic guarantee.
 - Only English-style quote matching has been exercised.
 
 ## Testing record
@@ -128,25 +164,84 @@ cross-paper evidence, number checks, missing facts, invalid JSON and retry, prov
 failure, missing configuration, long-document coverage, chunk merging, prompt-injection
 fencing and the HTTP adapter.
 
-Not done by the automated tests: any call to the real Groq API.
+Automated tests make no real Groq calls. Separate manual live validation is recorded below.
+The final automated suite contains 67 passing tests on Python 3.14/Windows.
 
 ## Manual paper audit
 
-Status: **NOT YET PERFORMED.** Fill this in after a live run.
+Status: **PERFORMED on December 3, 2026.** Raw model output was audited and
+corrected for the synthesis handoff; it was not accepted as automatically factual.
 
-- Paper (title, source URL, date accessed): ______
-- Model and date of run: ______
-- Fields whose quotes were checked against the PDF: ______
-- Correct and supported: ______
-- Quote real but claim wrong or incomplete: ______
-- Facts present in the paper but returned `Not reported`: ______
-- Rejected items and why: ______
-- Coverage (pages sent / skipped): ______
+- Source: [Attention Is All You Need, arXiv 1706.03762v7](https://arxiv.org/abs/1706.03762v7),
+  original publication year 2017. Downloaded PDF: 15 physical pages, 2,215,244 bytes.
+  SHA-256: `bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697`.
+- Model: `openai/gpt-oss-120b`, reasoning effort `low`; availability verified using
+  Groq's authenticated models endpoint. The response headers reported an 8,000 TPM
+  allowance. The account's billing tier/pricing was not audited; no zero-cost claim
+  is made. No credential is part of this record.
+- Final live run used `--max-chars 6000 --max-chunks 8`: 8 logical calls, 11 HTTP
+  requests including bounded retries. All calls used the committed adapter/runner,
+  with no private throttle wrapper. The 8-chunk budget is an explicit audit override;
+  the library default remains 6.
+- Coverage: 26,406 / 39,585 text characters, 8 / 11 chunks. Physical pages with sent
+  text: 1, 2, 6, 7, 8, 9, 10, 11. Entirely skipped: 3, 4, 5, 12, 13, 14, 15.
+  `Not reported` must not be interpreted as proof of absence.
+- There were 25 rejection diagnostics (some evidence and its parent claim generate
+  separate diagnostics). Causes included nonmatching quotations and numeric values
+  absent from the surviving evidence. These are not 25 independent false claims.
+- Visually inspected source pages 1, 2, 7, 8, 9, 10 and checked retained quotes in their
+  full local context. Method and German-translation BLEU were supported. Problem
+  wording included an attention detail absent from its cited excerpt; it was narrowed.
+  Dataset and conditions described WSJ parsing while the retained BLEU result described
+  translation. Those individual facts were real, but their combination was misleading.
+- The corrected handoff aligns the dataset and evaluation/training conditions with the
+  German translation result (28.4 BLEU, physical page 8). Missing limitations remain
+  `Not reported`; future-work suggestions are not relabelled as author-stated limitations.
+  Translation dataset/conditions were present but rejected in the automatic output,
+  demonstrating the remaining false-negative limitation.
+- The audit motivated regression coverage for line-wrap hyphens, numeric labels such as
+  F1, and an explicit warning when result/context have no shared source chunk. A common
+  chunk still does not establish semantic support; human review remains mandatory.
+- Raw output: ignored `output/attention-live-audit.json`. Human-corrected shared Summary
+  plus the original report and audit decisions: ignored
+  `output/attention-reviewed-handoff.json`. The original report remains unapproved;
+  `semantic_support_verified` remains false. Corrections are separately labelled.
+- Passed that corrected Summary directly to Harsha's completed PR #3 (`dc431bf`) in a
+  local boundary check, without copying his module into this branch. Markdown generation
+  and PDF export succeeded; the one-page PDF was rendered and visually inspected.
+  This checks a module boundary, not the complete application's live pipeline.
 
 ## Hand-off to synthesis (Harsha)
 
-For `result` and `conditions`, the value is built from the paper's own wording, with the
-metric name in `result` and split, sample size, environment and protocol in `conditions`
-when stated. A `Summary` from a real paper should be attached to the PR description once
-the manual audit is done. Any machine-readable metric or split field needs a schema change
-agreed with Paras.
+`tests/fixtures/extraction/handoff.json` supplies a complete shared Summary/report
+boundary fixture to the synthesis owner, including metric, split and page evidence.
+It is explicitly authored synthetic test data, not a genuine paper or provider run.
+The real audit output is kept separately under ignored `output/`, with a manual
+assessment below. No automatic semantic approval is encoded into Summary.
+
+The lead can reconstruct the shared dataclasses from either JSON record's `summary`
+object: Paper with tuple authors; Claim with tuple Passage evidence; Summary with
+tuple claims. Synthesis must retain the accompanying report rather than treating
+verified quote presence as factual approval. Any machine-readable metric/split
+field still requires a coordinated shared-contract change.
+
+
+## Reproducible live audit runner
+
+The committed runner replaces the earlier uncommitted wrapper:
+
+```powershell
+python -m scripts.extract_pdf path/to/paper.pdf path/to/paper-metadata.json --env-file .env --output output/extraction-audit.json
+```
+
+The metadata file contains the shared Paper fields from verified source metadata;
+`authors` is a JSON list. No bibliographic information is generated. Optional
+`--max-chars` and `--max-chunks` explicitly change the coverage/call budget. The
+output retains both `summary` and `report`, uses an ignored directory by default,
+and never contains the provider key. A failed run raises rather than saving a
+partial result. Keep the PDF outside Git.
+
+For source-audit reproduction, record the paper version and PDF hash, configured
+model, date, chunk settings, provider request count and checked physical pages.
+Never commit local .env files. Unit tests mock HTTP and clear provider settings,
+including when the user's local shell already has keys configured.
