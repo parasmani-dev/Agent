@@ -1,2 +1,5 @@
-streamlit>=1.40,<2
+streamlit>=1.68,<2
 pypdf>=5,<7
+
+# PDF export is part of the integrated app.
+-r requirements-export.txt
