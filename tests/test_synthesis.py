@@ -238,3 +238,12 @@ def test_demo_review_is_preserved():
     assert "SYNTHETIC DEMO" in result.review
     assert "do not prove gaps" in result.review
     assert len(result.comparison) == 3
+
+
+def test_demo_review_has_references():
+    from research_agent.pipeline import run_demo
+
+    result = run_demo("road accident detection")
+
+    assert result.review is not None
+    assert len(result.review.strip()) > 0
