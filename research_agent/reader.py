@@ -169,7 +169,7 @@ def read_pdf_with_report(
 ) -> ReaderResult:
     """Read a PDF and return page-aware passages, metadata and warnings."""
     from pypdf import PdfReader
-    from pypdf.errors import PdfReadError
+    from pypdf.errors import PdfReadError, DependencyError
 
     file_size = path.stat().st_size
     if file_size == 0:
@@ -193,6 +193,10 @@ def read_pdf_with_report(
         if reader.is_encrypted:
             try:
                 decrypted = reader.decrypt("")
+            except DependencyError as error:
+                raise PdfEncryptedError(
+                    "Encrypted PDF needs optional decryption support. Provide an unlocked text-based PDF."
+                ) from error
             except PdfReadError as error:
                 raise PdfEncryptedError(
                     "PDF is encrypted and could not be opened with an empty password."

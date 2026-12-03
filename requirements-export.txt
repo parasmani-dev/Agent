@@ -1,2 +1,2 @@
-# Optional PDF export; install after requirements.txt
+# PDF rendering dependency, included by the integrated app requirements.
 reportlab>=4,<5

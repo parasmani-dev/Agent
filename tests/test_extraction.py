@@ -276,7 +276,7 @@ def test_long_document_is_chunked_within_budget_and_reports_skipped_pages():
     doc = make_doc(long_pages())
     nothing = {f: NONE for f in FIELDS}
     client = FakeClient(nothing, nothing, nothing)
-    result = summarize_document(doc, client, max_chars=250, max_chunks=3)
+    result = summarize_document(doc, client, max_chars=250, max_chunks=3, reconcile=False)
     coverage = result.report.coverage
     assert len(client.calls) == 3 and result.report.model_calls == 3
     assert coverage.chunks_total > 3 and coverage.chunks_sent == 3
@@ -312,7 +312,7 @@ def test_claims_from_different_chunks_are_merged_with_a_review_flag():
     third["result"] = claim("84% accuracy on the rain split.",
                             ev(3, "accuracy reached 84% on the rain split"))
     client = FakeClient(first, second, third)
-    result = summarize_document(make_doc(pages), client, max_chars=120, max_chunks=3)
+    result = summarize_document(make_doc(pages), client, max_chars=120, max_chunks=3, reconcile=False)
     assert result.summary.get("problem") == "Detect accidents in low light."
     assert result.summary.get("result") == ("90% accuracy on the night split.; "
                                             "84% accuracy on the rain split.")
@@ -325,7 +325,7 @@ def test_evidence_must_come_from_pages_in_the_current_chunk():
     reply = {f: NONE for f in FIELDS}
     reply["result"] = claim("90% accuracy.", ev(2, "accuracy reached 90% on the night split"))
     client = FakeClient(reply, {f: NONE for f in FIELDS})
-    result = summarize_document(make_doc(pages), client, max_chars=120, max_chunks=2)
+    result = summarize_document(make_doc(pages), client, max_chars=120, max_chunks=2, reconcile=False)
     assert result.summary.get("result") == "Not reported"
     assert any("was not in the pages supplied" in r for r in reasons(result))
 
@@ -481,7 +481,7 @@ def test_quote_in_unsent_part_of_same_page_is_rejected():
     reply = {f: NONE for f in FIELDS}
     reply["method"] = claim("neural networks", ev(1, hidden))
     client = FakeClient(reply)
-    result = summarize_document(document, client, max_chars=60, max_chunks=1)
+    result = summarize_document(document, client, max_chars=60, max_chunks=1, reconcile=False)
     assert hidden not in client.calls[0][1]["content"]
     assert result.summary.get("method") == "Not reported"
     assert any("text supplied for this request" in reason for reason in reasons(result))
@@ -494,7 +494,7 @@ def test_quote_cannot_bridge_separately_sent_page_segments():
     reply = {f: NONE for f in FIELDS}
     reply["method"] = claim("neural classifier", ev(1, "the neural classifier uses features"))
     client = FakeClient(reply, reply, reply)
-    result = summarize_document(document, client, max_chars=60, max_chunks=3)
+    result = summarize_document(document, client, max_chars=60, max_chunks=3, reconcile=False)
     assert result.summary.get("method") == "Not reported"
 
 
@@ -652,6 +652,141 @@ def test_result_context_from_separate_experiments_is_explicitly_flagged():
     second = {f: NONE for f in FIELDS}
     second["dataset"] = claim("40K parsing sentences", ev(2, "parsing dataset contains 40K sentences"))
     second["conditions"] = claim("16K tokens", ev(2, "vocabulary has 16K tokens"))
-    result = summarize_document(make_doc(pages), FakeClient(first, second), max_chars=80, max_chunks=2)
+    result = summarize_document(make_doc(pages), FakeClient(first, second), max_chars=80, max_chunks=2, reconcile=False)
     assert any("result and dataset have no shared source chunk" in f for f in result.report.review_flags)
     assert any("result and conditions have no shared source chunk" in f for f in result.report.review_flags)
+
+
+# Cross-section consolidation regressions from the Spiking-DD source audit.
+
+def test_consolidation_prefers_evaluation_and_recovers_explicit_limitations():
+    pages = {
+        1: "Training progress: accuracy reached 94% after 30 epochs.",
+        2: "5 Results\nMain evaluation accuracy 94.40% with 0.301 M parameters.\n5.1 Limitations\nThe model is sensitive to hyperparameters.",
+    }
+    training = {f: NONE for f in FIELDS}
+    training["result"] = claim("94% accuracy", ev(1, "accuracy reached 94% after 30 epochs"))
+    evaluation = {f: NONE for f in FIELDS}
+    evaluation["result"] = claim("94.40% accuracy", ev(2, "Main evaluation accuracy 94.40%"))
+    consolidated = {f: NONE for f in FIELDS}
+    consolidated["result"] = claim("Main evaluation: 94.4% accuracy with 0.301M parameters.",
+                                    ev(2, "Main evaluation accuracy 94.40% with 0.301 M parameters"))
+    consolidated["limitations"] = claim("Sensitive to hyperparameters.",
+                                         ev(2, "The model is sensitive to hyperparameters"))
+    class ConsolidatingClient(FakeClient):
+        def complete(self, messages):
+            if len(self.calls) < 2:
+                return super().complete(messages)
+            self.calls.append(messages)
+            import re
+            # The final packet exposes immutable source IDs. Select the original
+            # blocks containing the facts, without generating quotation strings.
+            sources = re.findall(r"\[(E\d+) \| physical PDF page (\d+)\]\n(.*?)(?=\n\n\[E|\n<<<END_SOURCES_)",
+                                 messages[1]["content"], re.DOTALL)
+            reply = {f: NONE for f in FIELDS}
+            for field, phrase, value in [
+                ("result", "Main evaluation accuracy", "Main evaluation: 94.4% accuracy with 0.301M parameters."),
+                ("limitations", "sensitive to hyperparameters", "Sensitive to hyperparameters.")]:
+                source_id = next(key for key, page, text in sources if phrase in text)
+                reply[field] = {"value": value, "evidence": [{"passage_id": source_id}]}
+            return json.dumps(reply)
+    client = ConsolidatingClient(training, evaluation)
+    result = summarize_document(make_doc(pages), client, max_chars=max(map(len, pages.values())))
+    assert result.report.reconciled and result.report.model_calls == 3
+    assert not result.report.coverage.truncated
+    assert result.summary.get("result").startswith("Main evaluation: 94.4%")
+    assert "94% accuracy" not in result.summary.get("result")
+    assert result.summary.get("limitations") == "Sensitive to hyperparameters."
+    assert len(result.report.source_candidates) == 2
+    assert not any("combined from" in f or "earliest was used" in f for f in result.report.review_flags)
+    assert "This is the whole paper." not in client.calls[-1][1]["content"]
+
+
+def test_consolidation_cannot_look_at_previously_unsent_text():
+    candidates = {f: [] for f in FIELDS}
+    selected = [(1, [(1, "Results: an observed evaluation result.")])]
+    context = extraction._reconciliation_context(selected, candidates)
+    assert {page for page, text in context} == {1}
+    assert sum(len(text) for page, text in context) <= extraction.MAX_RECONCILIATION_CHARS
+
+
+def test_reconciliation_fragments_cannot_create_a_noncontiguous_source_quote():
+    document = make_doc({1: "The model was trained on one set and evaluated on a separate set."})
+    candidate, problems = extraction._validate_claim(
+        "method", "A model trained and evaluated.", [ev(1, "The model was evaluated on a separate set")],
+        document, {1: document.passages[0].text}, {1: "The model was evaluated on a separate set"})
+    assert candidate is None
+    assert any("contiguously" in p for p in problems)
+
+
+def test_excerpt_does_not_prove_that_a_test_environment_is_unreported():
+    reply = good_reply(conditions=claim("20% held out; no test environment reported", ev(2, "20% of clips are held out for testing")))
+    result = summarize_document(make_doc(), FakeClient(reply))
+    assert result.summary.get("conditions") == "Not reported"
+    assert any("paper-wide absence" in r for r in reasons(result))
+
+
+def test_numeric_notation_equivalence_does_not_conflate_distinct_accuracies():
+    assert extraction._numbers("94.40%") == extraction._numbers("94.4%")
+    assert extraction._numbers("94%") != extraction._numbers("94.40%")
+    assert extraction._numbers("0.301 M parameters") == extraction._numbers("0.301M parameters")
+    assert extraction._numbers("section 3.2.1") == {"3.2.1"}
+
+
+def test_unknown_and_foreign_consolidation_references_are_rejected():
+    refs = {"E1": (1, "Original source text for this paper.")}
+    items, problems = extraction._resolve_references([{"passage_id": "E999"}], refs)
+    assert not items and problems
+    items, problems = extraction._resolve_references([{"passage_id": "E1", "paper_id": "OTHER"}], refs)
+    document = make_doc({1: "Original source text for this paper."})
+    candidate, problems = extraction._validate_claim("method", "Source text.", items, document,
+        {1: document.passages[0].text}, {1: document.passages[0].text})
+    assert candidate is None and any("different paper" in p for p in problems)
+
+
+def test_equivalent_dimensions_and_epoch_counts_keep_valid_conditions():
+    assert extraction._numbers("640x480") == extraction._numbers("640×480") == {"640", "480"}
+    assert extraction._numbers("every four epochs") == extraction._numbers("every 4 epochs")
+    # Ordinary prose is not converted into an invented numerical quantity.
+    assert extraction._numbers("one method") == set()
+
+
+def test_original_linebreaks_are_preserved_for_reference_revalidation():
+    source = "The Leaky-\nIntegrate-and-Fire model generates spikes."
+    quote = extraction._find_quote("Leaky-Integrate-and-Fire model", source)
+    assert "\n" in quote
+    assert extraction._find_quote(quote, source) == quote
+
+
+def test_malformed_reference_identifier_is_a_validation_error_not_a_crash():
+    for value in [[], {}, None, 1]:
+        items, problems = extraction._resolve_references([{"passage_id": value}], {"E1": (1, "source text")})
+        assert not items and problems
+
+
+def test_sentence_punctuation_does_not_hide_valid_quantities():
+    assert extraction._numbers("Resolution 640x480.") == {"640", "480"}
+    assert extraction._numbers("Accuracy 94.40%.") == {"94.4%"}
+    assert extraction._numbers("0.301 M.") == {"0.301m"}
+
+
+def test_failed_consolidation_provider_call_never_returns_silent_partial_success():
+    pages = {1: "First source section has a stated method.", 2: "Second source section has a stated result."}
+    nothing = {f: NONE for f in FIELDS}
+    client = FakeClient(nothing, nothing, ProviderError("temporary provider failure"))
+    with pytest.raises(ProviderError, match="temporary provider failure"):
+        summarize_document(make_doc(pages), client, max_chars=max(map(len, pages.values())))
+    assert len(client.calls) == 3
+
+
+def test_consolidation_retains_one_earlier_supported_statement_with_a_flag():
+    pages = {1: "The first section describes a temporal classifier.",
+             2: "The second section describes the same classifier."}
+    first = {f: NONE for f in FIELDS}
+    first["method"] = claim("A temporal classifier.", ev(1, "describes a temporal classifier"))
+    nothing = {f: NONE for f in FIELDS}
+    result = summarize_document(make_doc(pages), FakeClient(first, nothing, nothing),
+                                max_chars=max(map(len, pages.values())))
+    assert result.summary.get("method") == "A temporal classifier."
+    assert any("method: consolidation could not verify" in flag for flag in result.report.review_flags)
+    assert result.report.source_candidates[0].value == "A temporal classifier."
