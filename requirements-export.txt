@@ -1,0 +1,2 @@
+# Optional PDF export; install after requirements.txt
+reportlab>=4,<5
