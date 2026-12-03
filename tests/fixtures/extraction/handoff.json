@@ -1,0 +1,108 @@
+{
+  "fixture_kind": "Authored synthetic boundary fixture, not a real paper or live provider run. is_demo=False exercises the real-document contract in tests only.",
+  "summary": {
+    "paper": {
+      "id": "REAL-1",
+      "title": "Synthetic live-style paper",
+      "authors": [
+        "A. Author"
+      ],
+      "year": 2026,
+      "source_url": "https://example.org/real-1",
+      "abstract": "abstract",
+      "is_demo": false
+    },
+    "source_kind": "full_text",
+    "claims": [
+      {
+        "field": "problem",
+        "value": "Detect accidents in low-light road video.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 1,
+            "text": "accident detection in low-light road video"
+          }
+        ]
+      },
+      {
+        "field": "method",
+        "value": "A temporal classifier using features from consecutive frames.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 2,
+            "text": "a temporal classifier combines features from consecutive frames"
+          }
+        ]
+      },
+      {
+        "field": "dataset",
+        "value": "NightSet, 400 clips from fixed cameras.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 2,
+            "text": "NightSet contains 400 clips from fixed cameras"
+          }
+        ]
+      },
+      {
+        "field": "result",
+        "value": "90% accuracy on the held-out split.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 3,
+            "text": "the classifier reaches 90% accuracy on the held-out split"
+          }
+        ]
+      },
+      {
+        "field": "conditions",
+        "value": "20% of clips held out for testing.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 2,
+            "text": "20% of clips are held out for testing"
+          }
+        ]
+      },
+      {
+        "field": "limitations",
+        "value": "Rain and moving cameras were not evaluated.",
+        "evidence": [
+          {
+            "paper_id": "REAL-1",
+            "page": 3,
+            "text": "rain and moving cameras were not evaluated"
+          }
+        ]
+      }
+    ]
+  },
+  "report": {
+    "coverage": {
+      "total_pages": 3,
+      "pages_sent": [
+        1,
+        2,
+        3
+      ],
+      "pages_skipped": [],
+      "chunks_total": 1,
+      "chunks_sent": 1,
+      "chars_total": 395,
+      "chars_sent": 395
+    },
+    "rejected": [],
+    "review_flags": [
+      "semantic support is unverified: a human must check every retained claim against its quoted evidence, including metric/split associations"
+    ],
+    "model": "fake-model",
+    "model_calls": 1,
+    "semantic_support_verified": false,
+    "provider_requests": null
+  }
+}

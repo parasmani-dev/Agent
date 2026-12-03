@@ -77,7 +77,8 @@ class FakeClient:
 
 @pytest.fixture(autouse=True)
 def no_live_environment(monkeypatch):
-    for name in ("GROQ_API_KEY", "GROQ_MODEL", "LLM_PROVIDER"):
+    monkeypatch.setattr(llm.time, "sleep", lambda seconds: None)
+    for name in ("GROQ_API_KEY", "GROQ_MODEL", "LLM_PROVIDER", "GROQ_REASONING_EFFORT"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -102,7 +103,7 @@ def test_verified_summary_carries_metric_split_and_page_evidence():
             assert p.paper_id == PAPER.id
             assert p.text in PAGES[p.page]
     assert result.report.rejected == ()
-    assert result.report.review_flags == ()
+    assert any("semantic support is unverified" in flag for flag in result.report.review_flags)
     assert result.report.semantic_support_verified is False
     assert result.report.model == "fake-model" and result.report.model_calls == 1
 
@@ -180,7 +181,7 @@ def test_invented_number_in_value_is_rejected_even_with_a_real_quote():
                                     ev(3, "the classifier reaches 90% accuracy on the held-out split")))
     result = summarize_document(make_doc(), FakeClient(reply))
     assert result.summary.get("result") == "Not reported"
-    assert any("numbers in the value are not in the verified quotes (95)" in r
+    assert any("numbers in the value are not in the verified quotes (95%)" in r
                for r in reasons(result))
 
 
@@ -470,3 +471,187 @@ def test_groq_configuration_comes_from_the_environment_and_nothing_is_hardcoded(
         GroqClient.from_env({"LLM_PROVIDER": "other", "GROQ_API_KEY": "k", "GROQ_MODEL": "m"})
     client = GroqClient.from_env({"GROQ_API_KEY": " k ", "GROQ_MODEL": " m "})
     assert client.model == "m"
+
+
+# Review regressions: chunk text, human review metadata and bounded HTTP retries.
+
+def test_quote_in_unsent_part_of_same_page_is_rejected():
+    hidden = "Hidden methodology uses neural networks."
+    document = make_doc({1: "Intro text. " * 20 + hidden})
+    reply = {f: NONE for f in FIELDS}
+    reply["method"] = claim("neural networks", ev(1, hidden))
+    client = FakeClient(reply)
+    result = summarize_document(document, client, max_chars=60, max_chunks=1)
+    assert hidden not in client.calls[0][1]["content"]
+    assert result.summary.get("method") == "Not reported"
+    assert any("text supplied for this request" in reason for reason in reasons(result))
+    assert result.report.coverage.truncated
+
+
+def test_quote_cannot_bridge_separately_sent_page_segments():
+    # The quote occurs in the original page, but straddles two requests.
+    document = make_doc({1: "a" * 45 + "the neural classifier uses features" + "b" * 45})
+    reply = {f: NONE for f in FIELDS}
+    reply["method"] = claim("neural classifier", ev(1, "the neural classifier uses features"))
+    client = FakeClient(reply, reply, reply)
+    result = summarize_document(document, client, max_chars=60, max_chunks=3)
+    assert result.summary.get("method") == "Not reported"
+
+
+def test_verified_words_with_unsupported_meaning_are_always_flagged_for_review():
+    reply = good_reply(method=claim("This method solves every research problem.",
+                                    ev(2, "a temporal classifier combines features from consecutive frames")))
+    result = summarize_document(make_doc(), FakeClient(reply))
+    assert result.report.semantic_support_verified is False
+    assert any("human must check every retained claim" in f for f in result.report.review_flags)
+
+
+def test_compatibility_api_warns_that_the_report_must_be_retained():
+    with pytest.warns(extraction.ExtractionReviewWarning, match="summarize_document"):
+        summary = summarize_paper(make_doc(), FakeClient(good_reply()))
+    assert summary.paper == PAPER
+
+
+def http_error(code, headers=None, message="failure", error_code=None):
+    error = {"message": message}
+    if error_code:
+        error["code"] = error_code
+    return urllib.error.HTTPError(llm.GROQ_CHAT_URL, code, "failed", headers or {},
+                                  io.BytesIO(json.dumps({"error": error}).encode()))
+
+
+def sequence_transport(monkeypatch, *replies):
+    attempts = []
+    sleeps = []
+    pending = list(replies)
+    def send(request, timeout):
+        attempts.append(json.loads(request.data))
+        reply = pending.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return FakeResponse({"choices": [{"message": {"content": json.dumps(reply)}}]})
+    monkeypatch.setattr(llm.urllib.request, "urlopen", send)
+    monkeypatch.setattr(llm.time, "sleep", sleeps.append)
+    return attempts, sleeps
+
+
+def test_rate_limit_retries_with_retry_after_and_reports_actual_requests(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch, http_error(429, {"Retry-After": "2.5"}), good_reply())
+    client = groq()
+    result = summarize_document(make_doc(), client)
+    assert sleeps == [2.5]
+    assert len(attempts) == 2 and client.request_count == 2
+    assert result.report.provider_requests == 2
+    assert result.report.model_calls == 1
+    assert attempts[0]["max_completion_tokens"] == llm.MAX_COMPLETION_TOKENS
+
+
+def test_json_generation_400_is_retried_but_other_400_is_not(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch,
+        http_error(400, error_code="json_validate_failed"), good_reply())
+    assert "90% accuracy" in summarize_document(make_doc(), groq()).summary.get("result")
+    assert len(attempts) == 2 and sleeps == [1.0]
+    attempts, sleeps = sequence_transport(monkeypatch, http_error(400, message="invalid model"))
+    with pytest.raises(ProviderError, match="HTTP 400"):
+        groq().complete([])
+    assert len(attempts) == 1 and sleeps == []
+
+
+def test_repeated_rate_limits_stop_after_bounded_attempts(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch, *(http_error(429) for _ in range(3)))
+    with pytest.raises(ProviderError, match="after 3 request"):
+        groq().complete([])
+    assert len(attempts) == 3 and sleeps == [1.0, 2.0]
+
+
+def test_retry_after_over_budget_fails_without_early_retry(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch, http_error(429, {"Retry-After": "120"}))
+    with pytest.raises(ProviderError, match="automatic wait budget"):
+        groq().complete([])
+    assert len(attempts) == 1 and sleeps == []
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 413])
+def test_permanent_provider_errors_are_not_retried_or_echoed(monkeypatch, status):
+    attempts, sleeps = sequence_transport(monkeypatch,
+        http_error(status, message="gsk_test_secret confidential paper text"))
+    with pytest.raises(ProviderError) as info:
+        groq().complete([])
+    assert "gsk_test_secret" not in str(info.value)
+    assert "confidential paper" not in str(info.value)
+    assert len(attempts) == 1 and not sleeps
+
+
+def test_transient_server_error_retries_with_backoff(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch, http_error(503), good_reply())
+    assert groq().complete([])
+    assert len(attempts) == 2 and sleeps == [1.0]
+
+
+def test_retry_after_http_date_and_invalid_values():
+    from datetime import datetime, timezone, timedelta
+    from email.utils import format_datetime
+    header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=20), usegmt=True)
+    assert 18 <= llm._retry_delay({"Retry-After": header}, 1) <= 20
+    for invalid in ["invalid", "nan", "-3"]:
+        assert llm._retry_delay({"Retry-After": invalid}, 2) == 2.0
+
+
+@pytest.mark.parametrize("options", [{"max_attempts": 0}, {"max_attempts": 4},
+                                     {"max_retry_wait": 61}, {"timeout": 0}])
+def test_provider_retry_configuration_is_bounded(options):
+    with pytest.raises(ValueError):
+        GroqClient("test-key", "test-model", **options)
+
+
+def test_rate_limit_reset_header_is_used_when_retry_after_is_missing(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch,
+        http_error(429, {"x-ratelimit-reset-tokens": "12.5s"}), good_reply())
+    assert groq().complete([])
+    assert len(attempts) == 2 and sleeps == [12.6]
+    assert llm._duration_seconds("2m3.5s") == 123.5
+    assert llm._duration_seconds("500ms") == .5
+    assert llm._duration_seconds("invalid") is None
+
+
+def test_reasoning_effort_is_explicit_model_configuration(monkeypatch):
+    attempts, sleeps = sequence_transport(monkeypatch, good_reply())
+    client = GroqClient.from_env({"GROQ_API_KEY": "test-only", "GROQ_MODEL": "some-model",
+                                 "GROQ_REASONING_EFFORT": "low"})
+    assert client.complete([])
+    assert attempts[0]["reasoning_effort"] == "low"
+
+
+def test_pdf_linewrap_hyphens_match_but_inline_hyphens_remain_distinct():
+    assert extraction._find_quote("accident detection method", "accident detec-\ntion method")
+    assert extraction._find_quote("English-to-German translation", "English-\nto-German translation")
+    assert extraction._find_quote("resign the contract", "re-sign the contract") is None
+
+
+def test_metric_names_are_not_numbers_and_numeric_signs_units_are_preserved():
+    assert extraction._numbers("F1 score 92.7; 8 P100 GPUs; 16K tokens") == {"92.7", "8", "16k"}
+    assert extraction._numbers("-3.5%") != extraction._numbers("3.5%")
+    assert extraction._numbers("16K") != extraction._numbers("18K")
+    assert extraction._numbers("100,000") == {"100000"}
+
+
+def test_f1_result_is_kept_when_the_quote_omits_the_metric_label():
+    pages = {1: "The score on the held-out evaluation reached 92.7."}
+    reply = {f: NONE for f in FIELDS}
+    reply["result"] = claim("F1 score of 92.7.", ev(1, "The score on the held-out evaluation reached 92.7."))
+    result = summarize_document(make_doc(pages), FakeClient(reply))
+    assert result.summary.get("result") == "F1 score of 92.7."
+    assert any("semantic support is unverified" in f for f in result.report.review_flags)
+
+
+def test_result_context_from_separate_experiments_is_explicitly_flagged():
+    pages = {1: "Translation reached 28.4 BLEU on an English-German test set.",
+             2: "The parsing dataset contains 40K sentences; its vocabulary has 16K tokens."}
+    first = {f: NONE for f in FIELDS}
+    first["result"] = claim("28.4 BLEU", ev(1, "Translation reached 28.4 BLEU"))
+    second = {f: NONE for f in FIELDS}
+    second["dataset"] = claim("40K parsing sentences", ev(2, "parsing dataset contains 40K sentences"))
+    second["conditions"] = claim("16K tokens", ev(2, "vocabulary has 16K tokens"))
+    result = summarize_document(make_doc(pages), FakeClient(first, second), max_chars=80, max_chunks=2)
+    assert any("result and dataset have no shared source chunk" in f for f in result.report.review_flags)
+    assert any("result and conditions have no shared source chunk" in f for f in result.report.review_flags)

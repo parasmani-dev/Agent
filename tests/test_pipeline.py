@@ -61,7 +61,9 @@ def test_rejects_empty_selection_and_topic():
         run_demo("topic", [])
 
 
-def test_live_features_do_not_silently_return_fake_papers():
+def test_live_features_do_not_silently_return_fake_papers(monkeypatch):
+    for name in ("GROQ_API_KEY", "GROQ_MODEL", "LLM_PROVIDER", "GROQ_REASONING_EFFORT"):
+        monkeypatch.delenv(name, raising=False)
     with pytest.raises(NotImplementedError):
         search_papers("topic", demo=False)
     paper = Paper("real", "Actual paper", ("Author",), 2025, "", "abstract")

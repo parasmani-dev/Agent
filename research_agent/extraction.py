@@ -20,6 +20,7 @@ import json
 import re
 import secrets
 import unicodedata
+import warnings
 from dataclasses import dataclass
 
 from research_agent.llm import GroqClient, LLMClient
@@ -99,6 +100,7 @@ class ExtractionReport:
     model_calls: int
     # Always False: quotes are verified to exist, not to support the claim.
     semantic_support_verified: bool = False
+    provider_requests: int | None = None
 
 
 @dataclass(frozen=True)
@@ -111,11 +113,21 @@ class ExtractionResult:
 # Public entry points
 # --------------------------------------------------------------------------
 
+class ExtractionReviewWarning(UserWarning):
+    """The caller used the compatibility API, which cannot return review metadata."""
+
+
 def summarize_paper(document: Document, client: LLMClient | None = None) -> Summary:
     """Stable pipeline entry point. Demo fixtures stay deterministic and offline."""
     if _is_demo_fixture(document):
         return _summarize_demo(document)
-    return summarize_document(document, client).summary
+    result = summarize_document(document, client)
+    warnings.warn(
+        "Live summary requires human evidence review. Use summarize_document() to "
+        "retain coverage, rejected claims and review flags; summarize_paper() returns "
+        "only the shared Summary contract.", ExtractionReviewWarning, stacklevel=2,
+    )
+    return result.summary
 
 
 def summarize_document(document: Document, client: LLMClient | None = None, *,
@@ -139,29 +151,47 @@ def summarize_document(document: Document, client: LLMClient | None = None, *,
 
     candidates: dict[str, list[_Candidate]] = {f: [] for f in FIELDS}
     rejected: list[RejectedItem] = []
+    source_chunks = {field: set() for field in FIELDS}
     calls = 0
+    requests_before = getattr(client, "request_count", None)
     for chunk_no, chunk in selected:
         messages = _build_messages(document, chunk, chunk_no, len(chunks), len(pages))
         parsed, used = _ask_with_retry(client, messages, chunk_no)
         calls += used
-        allowed = {page for page, _ in chunk}
+        supplied = {page: piece for page, piece in chunk}
         for field in FIELDS:
             value, items = parsed[field]
-            candidate, problems = _validate_claim(field, value, items, document, pages, allowed)
+            candidate, problems = _validate_claim(field, value, items, document, pages, supplied)
             rejected.extend(RejectedItem(field, reason, chunk_no) for reason in problems)
             if candidate is not None:
                 candidates[field].append(candidate)
+                source_chunks[field].add(chunk_no)
 
     claims, flags = _merge(candidates)
+    flags.insert(0, "semantic support is unverified: a human must check every retained "
+                 "claim against its quoted evidence, including metric/split associations")
     flags.extend(_coverage_flags(coverage))
+    if rejected:
+        flags.append(f"{len(rejected)} evidence/claim validation issue(s); inspect report.rejected")
     if (_value_of(claims, "result") != NOT_REPORTED
             and _value_of(claims, "conditions") == NOT_REPORTED):
         flags.append("result is reported without conditions: do not compare it with other "
                      "papers' scores until the dataset, split and protocol are checked")
 
+    if _value_of(claims, "result") != NOT_REPORTED:
+        for context in ("dataset", "conditions"):
+            if source_chunks["result"].isdisjoint(source_chunks[context]):
+                flags.append(f"result and {context} have no shared source chunk: they may "
+                             "describe different experiments; verify alignment before comparing scores")
+
     summary = Summary(document.paper, document.source_kind, tuple(claims))
+    requests_after = getattr(client, "request_count", None)
+    provider_requests = (requests_after - requests_before
+                         if isinstance(requests_before, int) and isinstance(requests_after, int)
+                         else None)
     report = ExtractionReport(coverage, tuple(rejected), tuple(flags),
-                              getattr(client, "model", "unknown"), calls)
+                              getattr(client, "model", "unknown"), calls,
+                              provider_requests=provider_requests)
     return ExtractionResult(summary, report)
 
 
@@ -293,10 +323,11 @@ Rules:
 2. Use only what the supplied pages state. Do not use outside knowledge and do not guess.
 3. Reply with one JSON object with exactly these keys: problem, method, dataset, result, conditions, limitations.
 4. Every key maps to {{"value": "<short statement>", "evidence": [{{"page": <page number>, "quote": "<words copied exactly from that page>"}}]}}.
-5. Quotes must be copied word for word from the page you cite, at least 10 characters, preferably one sentence. Cite only page numbers shown in the [PAGE n] markers.
+5. Quotes must be copied word for word from the page you cite, at least 10 characters, use a short contiguous phrase (10-180 characters), never join omitted phrases or rewrite wording. Cite only page numbers shown in the [PAGE n] markers.
 6. If the supplied pages do not state a field, use {{"value": "Not reported", "evidence": []}}. Never invent values, numbers, datasets or conditions.
 7. result: give the metric name and the value exactly as reported. conditions: give the dataset split, sample size, test environment and protocol details, but only those the pages state.
-8. Output only the JSON object, with no markdown and no commentary."""
+8. Keep each value to one short statement about a single experiment. Do not combine unrelated datasets, metrics or splits in one claim. Each number must occur in its evidence.
+9. Output only the JSON object, with no markdown and no commentary."""
 
 
 def _build_messages(document: Document, chunk: _Chunk, chunk_no: int, chunk_count: int,
@@ -402,7 +433,7 @@ class _Candidate:
 
 
 def _validate_claim(field: str, value: str, items: _RawItems, document: Document,
-                    pages: dict[int, str], allowed_pages: set[int]
+                    pages: dict[int, str], supplied: dict[int, str]
                     ) -> tuple[_Candidate | None, list[str]]:
     """Return a verified candidate (or None) and the reasons anything was rejected."""
     value = " ".join(value.split())
@@ -412,7 +443,7 @@ def _validate_claim(field: str, value: str, items: _RawItems, document: Document
     problems: list[str] = []
     evidence: list[Passage] = []
     for item in items[:MAX_ITEMS_CHECKED]:
-        passage, problem = _check_evidence_item(item, document, pages, allowed_pages)
+        passage, problem = _check_evidence_item(item, document, pages, supplied)
         if problem:
             problems.append(problem)
         elif passage not in evidence:
@@ -431,7 +462,7 @@ def _validate_claim(field: str, value: str, items: _RawItems, document: Document
 
 
 def _check_evidence_item(item: object, document: Document, pages: dict[int, str],
-                         allowed_pages: set[int]) -> tuple[Passage | None, str]:
+                         supplied: dict[int, str]) -> tuple[Passage | None, str]:
     if not isinstance(item, dict):
         return None, "evidence item is not an object"
     other = item.get("paper_id")
@@ -442,14 +473,14 @@ def _check_evidence_item(item: object, document: Document, pages: dict[int, str]
         return None, "evidence has no valid page number"
     if page not in pages:
         return None, f"page {page} does not exist in this document"
-    if page not in allowed_pages:
+    if page not in supplied:
         return None, f"page {page} was not in the pages supplied for this request"
     quote = item.get("quote")
     if not isinstance(quote, str) or len(_fold(quote)[0]) < MIN_QUOTE_CHARS:
         return None, f"quote on page {page} is missing or shorter than {MIN_QUOTE_CHARS} characters"
-    span = _find_quote(quote, pages[page])
+    span = _find_quote(quote, supplied[page])
     if span is None:
-        return None, f"quote not found on page {page}"
+        return None, f"quote not found on page {page} in the text supplied for this request"
     return Passage(document.paper.id, page, span), ""
 
 
@@ -463,12 +494,17 @@ def _as_page(value: object) -> int | None:
     return None
 
 
-def _fold(text: str) -> tuple[str, list[int]]:
-    """Case-fold, apply NFKC and collapse whitespace, remembering original positions."""
+def _fold(text: str, *, dehyphenate: bool = False) -> tuple[str, list[int]]:
+    """Normalize PDF whitespace/line-wraps while retaining original character positions."""
+    skip = set()
+    for match in re.finditer(r"(?<=[A-Za-z])-[ \t]*\r?\n[ \t]*(?=[A-Za-z])", text):
+        skip.update(range(match.start() + (0 if dehyphenate else 1), match.end()))
     chars: list[str] = []
     positions: list[int] = []
     pending_space = False
     for i, original in enumerate(text):
+        if i in skip or original == "\u00ad":
+            continue
         for ch in unicodedata.normalize("NFKC", original).casefold():
             if ch.isspace():
                 pending_space = bool(chars)
@@ -483,12 +519,17 @@ def _fold(text: str) -> tuple[str, list[int]]:
 
 
 def _find_quote(quote: str, page_text: str) -> str | None:
-    """Return the page's own wording for a quote, ignoring case and whitespace only."""
+    """Return source wording for a quote, normalizing case, whitespace and PDF line-wraps."""
     folded_quote, _ = _fold(quote)
     if not folded_quote:
         return None
     folded_page, positions = _fold(page_text)
     at = folded_page.find(folded_quote)
+    if at < 0:
+        # Also allow removal of a PDF line-wrap hyphen. Ordinary inline hyphens
+        # are never deleted, and the returned evidence is still the source span.
+        folded_page, positions = _fold(page_text, dehyphenate=True)
+        at = folded_page.find(folded_quote)
     if at < 0:
         return None
     start, end = positions[at], positions[at + len(folded_quote) - 1]
@@ -497,7 +538,10 @@ def _find_quote(quote: str, page_text: str) -> str | None:
 
 
 def _numbers(text: str) -> set[str]:
-    return {token.replace(",", "") for token in re.findall(r"\d+(?:[.,]\d+)*", text)}
+    text = text.replace("\u2212", "-")
+    return {token.replace(",", "").casefold() for token in re.findall(
+        r"(?<![\w.])[-+]?\d+(?:[.,]\d+)*(?:%|[kKmMbB])?(?![\w.])", text
+    )}
 
 
 # --------------------------------------------------------------------------
