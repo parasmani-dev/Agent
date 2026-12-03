@@ -972,3 +972,16 @@ def test_enforces_overall_deadline(monkeypatch, tmp_path):
 
     assert resolver_calls == []
     assert opener_calls == []
+
+
+def test_encrypted_pdf_without_optional_crypto_has_actionable_error(tmp_path, monkeypatch):
+    import pypdf
+    from pypdf.errors import DependencyError
+    class EncryptedReader:
+        is_encrypted = True
+        def decrypt(self, password):
+            raise DependencyError("optional encryption backend unavailable")
+    monkeypatch.setattr(pypdf, "PdfReader", lambda stream: EncryptedReader())
+    path = _write_pdf(tmp_path, b"%PDF-test fixture")
+    with pytest.raises(PdfEncryptedError, match="unlocked text-based PDF"):
+        read_pdf(path, _real_paper())

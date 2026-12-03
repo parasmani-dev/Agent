@@ -371,3 +371,26 @@ def test_missing_evaluation_details_are_not_claimed_to_differ():
     assert "compatibility cannot be established" in notes[0]
     assert "datasets differ" not in notes[0]
     assert "testing conditions differ" not in notes[0]
+
+
+def test_translation_metrics_are_recognized():
+    rows = compare_papers([make_summary(result="BLEU 30.88; ROUGE-L 0.4")])
+    assert rows[0]["Metric"] == "bleu / rouge-l"
+
+
+def test_pdf_preserves_arrow_meaning_and_line_hyphens(tmp_path):
+    pytest.importorskip("reportlab")
+    from pypdf import PdfReader
+    from research_agent.synthesis import export_pdf
+    path = export_pdf("# Test\nZero\u2011shot En\u2192It evaluation", tmp_path / "unicode.pdf")
+    text = PdfReader(path).pages[0].extract_text()
+    assert "Zero-shot En -> It evaluation" in text
+
+
+def test_pdf_rejects_unrenderable_source_characters_without_losing_them(tmp_path):
+    pytest.importorskip("reportlab")
+    from research_agent.synthesis import export_pdf
+    path = tmp_path / "missing.pdf"
+    with pytest.raises(ValueError, match="Download Markdown"):
+        export_pdf("# Test\nAuthor: \u4e2d", path)
+    assert not path.exists()
